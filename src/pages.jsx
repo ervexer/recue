@@ -184,7 +184,30 @@ function UploadFolderCard({folder, onOpen, onDelete}) {
   </article>;
 }
 
-export function Uploads({uploads, request, onRequestHandled, onUpload, onDeleteUpload, catalog, folders,
+function UploadProgressCard({task, onPause, onResume, onCancel, onChoose}) {
+  const percent = task.totalBytes ? Math.min(100, Math.floor(task.uploadedBytes * 100 / task.totalBytes)) : 0;
+  const size = value => value < 1024 ** 3 ? (value / 1024 ** 2).toFixed(0) + " MB" : (value / 1024 ** 3).toFixed(2) + " GB";
+  const label = task.status === "processing" ? "Processing video and tracks…"
+    : task.status === "paused" ? "Upload paused"
+      : task.status === "failed" ? "Upload needs attention" : "Uploading video · " + percent + "%";
+  return <article className="upload-progress-card" aria-label={task.title + ": " + label}>
+    <div className="upload-progress-heading"><strong>{task.title}</strong><span>{label}</span></div>
+    <progress max="100" value={task.status === "processing" ? undefined : percent} aria-label={label}/>
+    {task.status !== "processing" && <small>{size(task.uploadedBytes || 0)} / {size(task.totalBytes)}</small>}
+    {task.error && <p role="alert">{task.error}</p>}
+    <div className="upload-progress-actions">
+      {task.status === "uploading" && <button type="button" onClick={() => onPause(task)}>Pause</button>}
+      {task.needsFile && <label className="upload-progress-file">Choose the video file<input type="file" accept=".mp4,.mov,.mkv,.webm,.m4v,.avi,video/*"
+        onChange={event => { const file = event.target.files?.[0]; if (file) onChoose(task, file); }}/></label>}
+      {(task.status === "paused" || task.status === "failed") && <button type="button" onClick={() => onResume(task)}>
+        {task.status === "paused" ? "Resume" : "Retry"}
+      </button>}
+      <button type="button" disabled={task.status === "processing"} onClick={() => onCancel(task)}>Cancel</button>
+    </div>
+  </article>;
+}
+
+export function Uploads({uploads, tasks = [], request, onRequestHandled, onUpload, onPauseUpload, onResumeUpload, onChooseUpload, onCancelUpload, onDeleteUpload, catalog, folders,
   activeFolderId, onOpenFolder, onDialog, onCreateFolder, onDeleteFolder, guest}) {
   const [panel, setPanel] = useState(request ? "video" : null);
   const [formKey, setFormKey] = useState(0);
@@ -293,11 +316,13 @@ export function Uploads({uploads, request, onRequestHandled, onUpload, onDeleteU
         <CardActions title={activeFolder.name} action="Delete folder" onAction={() => confirmDelete(activeFolder)}/>
       </div>}
       <div className="catalog-grid" id="uploads-grid">
+        {tasks.filter(task => (task.folderId || null) === (parentId || null)).map(task => <UploadProgressCard key={task.id} task={task}
+          onPause={onPauseUpload} onResume={onResumeUpload} onCancel={onCancelUpload} onChoose={onChooseUpload}/>) }
         {visibleFolders.map(folder => <UploadFolderCard key={folder.id} folder={folder} onOpen={openFolder} onDelete={confirmDelete}/>)}
         {cards.map(film => <FilmCard key={film.id} film={film} catalog={catalog} uploaded
           href={guest ? "#/register" : undefined} onDelete={!guest && film.url ? onDeleteUpload : undefined}/>)}
       </div>
-      {activeFolder && !visibleFolders.length && !cards.length && <p className="upload-folder-empty">Upload a film to add it to this folder.</p>}
+      {activeFolder && !visibleFolders.length && !cards.length && !tasks.some(task => task.folderId === activeFolder.id) && <p className="upload-folder-empty">Upload a film to add it to this folder.</p>}
     </section>
   </main>;
 }
@@ -326,8 +351,8 @@ function UploadForm({home = false, initialTitle = "", onUpload}) {
       await onUpload({title, source, en: files.en, ru: files.ru});
       form.reset();
       setFiles({});
-    } catch {
-      setError("Could not read the selected files. Please select them again.");
+    } catch (problem) {
+      setError(problem.message || "Could not process the selected files. Please try again.");
     } finally {
       setBusy(false);
     }
@@ -360,17 +385,16 @@ function UploadForm({home = false, initialTitle = "", onUpload}) {
       <label className="title-label" htmlFor={id}>Film title</label>
       <input id={id} name="title" placeholder="Enter a title" defaultValue={initialTitle} required/>
       <label className="drop" id={home ? undefined : "uploads-drop"} hidden={isLink} onDragOver={event => event.preventDefault()} onDrop={drop}>
-        <input type="file" name="video" accept=".mp4,.mov,.mkv,video/*" aria-label="Video file" disabled={isLink} required={!isLink} onChange={fileChange}/>
-        <img src={asset("upload.png")} alt=""/><span>{files.video?.name || "Choose a video or drop it here"}</span><small>MP4, MOV or MKV</small>
+        <input type="file" name="video" accept=".mp4,.mov,.mkv,.webm,.m4v,.avi,video/*" aria-label="Video file" disabled={isLink} required={!isLink} onChange={fileChange}/>
+        <img src={asset("upload.png")} alt=""/><span>{files.video?.name || "Choose a video or drop it here"}</span><small>MP4, MOV, MKV, WebM or AVI</small>
       </label>
       {!home && <div className="upload-link" hidden={!isLink}>
         <input type="url" name="url" aria-label="Direct video link" placeholder="Paste a video link" disabled={!isLink} required={isLink}/>
         <button type="submit" aria-label="Add linked video" disabled={busy || !isLink}><img src={asset("upload.png")} alt=""/></button>
       </div>}
       {[["en", "English", "paperclip.png"], ["ru", "Russian", "plus.png"]].map(([name, language, icon]) => {
-        const required = name === "en" && !isLink;
-        return <label className="sub" key={name}>{language} subtitles <small>{files[name]?.name || (required ? "Required" : "Optional")}</small>
-          <input type="file" name={name} accept=".vtt,.srt" aria-label={language + " subtitles"} required={required} onChange={fileChange}/>
+        return <label className="sub" key={name}>{language} subtitles <small>{files[name]?.name || "Optional"}</small>
+          <input type="file" name={name} accept=".vtt,.srt" aria-label={language + " subtitles"} onChange={fileChange}/>
           <img src={asset(icon)} alt=""/>
         </label>;
       })}

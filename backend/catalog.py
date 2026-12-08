@@ -3,7 +3,7 @@ from psycopg import Connection
 
 def read_catalog(connection: Connection) -> dict:
     entries = connection.execute("""
-        SELECT v.source_key AS slug, v.title, v.video_type AS type, c.description,
+        SELECT v.source_key AS slug, v.title, v.video_type AS type, v.file_url AS url, v.media_tracks, c.description,
             c.cover_url AS cover, c.release_year AS year, c.release_end_year AS end_year, c.seasons,
             COALESCE(g.name, '') AS genre, COALESCE(l.code, '') AS level,
             ARRAY(

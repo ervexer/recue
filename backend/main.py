@@ -17,6 +17,8 @@ from .bookmarks import read_bookmarks, set_bookmark
 from .catalog import read_catalog, remove_catalog_film
 from .collections import Update, sync_collections
 from .database import create_pool, database_url, migrate
+from .media import catalog_media_router, router as media_router
+from .media.processing import MAX_SUBTITLE_BYTES, MAX_UPLOAD_BYTES
 
 BODY_LIMIT = 4 * 1024 * 1024
 logger = logging.getLogger(__name__)
@@ -67,6 +69,8 @@ app = FastAPI(
 
 
 app.include_router(auth_router)
+app.include_router(media_router)
+app.include_router(catalog_media_router)
 
 
 def reply(body: dict, status: int = 200) -> JSONResponse:
@@ -160,3 +164,20 @@ def save_video(slug: str, request: Request, payload: Bookmark, token: PrivateSes
         if not found:
             raise HTTPException(404, "Video not found")
     return reply({"configured": True, "saved": payload.saved})
+
+
+
+@app.middleware("http")
+async def upload_body_limit(request: Request, call_next):
+    if request.url.path == "/api/uploads" and request.method == "POST":
+        length = request.headers.get("content-length")
+        maximum = MAX_UPLOAD_BYTES + 2 * MAX_SUBTITLE_BYTES + 1024 * 1024
+        if length is None:
+            return reply({"detail": "Content-Length is required for video uploads."}, 411)
+        try:
+            size = int(length)
+        except ValueError:
+            return reply({"detail": "Invalid Content-Length."}, 400)
+        if size > maximum:
+            return reply({"detail": "The upload exceeds the server limit."}, 413)
+    return await call_next(request)

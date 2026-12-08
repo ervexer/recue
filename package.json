@@ -4,11 +4,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "concurrently --passthrough-arguments --kill-others --names api,web \"python -B -m backend.dev\" \"vite {@}\" --",
+    "dev": "concurrently --passthrough-arguments --kill-others --names api,web \".\\.venv\\Scripts\\python.exe -B -m backend.dev\" \"vite {@}\" --",
     "build": "vite build",
-    "preview": "concurrently --passthrough-arguments --kill-others --names api,web \"python -B -m uvicorn backend.main:app --host 127.0.0.1 --port 8000\" \"vite preview {@}\" --"
+    "preview": "concurrently --passthrough-arguments --kill-others --names api,web \".\\.venv\\Scripts\\python.exe -B -m uvicorn backend.main:app --host 127.0.0.1 --port 8000\" \"vite preview {@}\" --"
   },
   "dependencies": {
+    "hls.js": "^1.7.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

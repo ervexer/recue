@@ -24,7 +24,10 @@ export const genres = [...new Set([
 export const defaultCatalog = {films, examples, genres, levels};
 
 export function databaseCatalog(data) {
-  const films = data.items.filter(item => item.type === "film").map(item => ({...item, image: item.slug}));
+  const films = data.items.filter(item => item.type === "film").map(item => ({
+    ...item, image: item.slug, hls: item.url,
+    audio: item.media_tracks?.audio || [], subtitles: item.media_tracks?.subtitles || []
+  }));
   const examples = data.items.filter(item => item.type === "series").map(item => ({
     ...item, id: item.slug, years: item.end_year ? item.year + "–" + item.end_year : String(item.year ?? "")
   }));

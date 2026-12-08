@@ -1,6 +1,6 @@
 import React, {useEffect, useRef, useState} from "react";
 import {createRoot} from "react-dom/client";
-import {asset, createUpload, getWatchRoute, watchLink} from "./media.js";
+import {asset, createUpload, createUploadSession, deleteUpload, getWatchRoute, listPendingUploads, listUploads, resumeUpload, watchLink} from "./media.js";
 import {Catalog, Home, Uploads} from "./pages.jsx";
 import {Collections, saveWord} from "./collections.jsx";
 import {useCollections} from "./collection-storage.js";
@@ -71,18 +71,39 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
   const [activeCollection, setActiveCollection] = useState("favorites");
   const [dialog, setDialog] = useState(null);
   const [uploadRequest, setUploadRequest] = useState(null);
+  const [uploadTasks, setUploadTasks] = useState([]);
   const [catalogSearch, setCatalogSearch] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [activeFolderId, setActiveFolderId] = useState(null);
   const content = useRef(null);
   const searchField = useRef(null);
   const searchButton = useRef(null);
-  const nextUpload = useRef(0);
   const watch = getWatchRoute(hash, uploads, catalog);
   const active = tabs.find(([route]) => route === (watch?.back || hash)) || tabs[0];
   const guestSection = !canManage && !mode && (hash === "#/uploads" || hash === "#/collections");
   const homeOpen = !mode && !watch && !profileOpen && active[0] === "#home";
 
+  useEffect(() => {
+    let active = true;
+    if (!canManage) {
+      setUploadLibrary({uploads: [], folders: []});
+      return () => { active = false; };
+    }
+    Promise.all([listUploads(), listPendingUploads()]).then(([uploads, pending]) => {
+      if (!active) return;
+      setUploadLibrary(current => ({...current, uploads}));
+      const tasks = pending.map(item => ({
+        ...item, totalBytes: item.total_bytes || 0, uploadedBytes: item.uploaded_bytes || 0,
+        source: null, folderId: null, phase: item.status,
+        status: item.status === "uploading" ? "paused" : item.status,
+        needsFile: item.status === "uploading",
+        error: item.status === "uploading" ? "Choose the same file to continue this interrupted upload." : item.error || ""
+      }));
+      setUploadTasks(tasks);
+      for (const task of tasks.filter(item => item.status === "processing")) void runUploadTask(task);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [canManage]);
   useEffect(() => { setDialog(null); }, [hash]);
   useEffect(() => {
     const pageTitle = mode ? (mode === "register" ? "Create an account" : "Sign in")
@@ -105,12 +126,70 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
   async function addUpload(details, folderId = null) {
     if (!canManage) return;
     const upload = await createUpload(details);
-    const item = {...upload, id: nextUpload.current++};
+    const item = {...upload, folderId};
     setUploadLibrary(library => ({
       ...library,
       uploads: [...library.uploads, {...item, folderId: library.folders.some(folder => folder.id === folderId) ? folderId : null}]
     }));
     return item;
+  }
+
+  function updateUploadTask(id, update) {
+    setUploadTasks(tasks => tasks.map(task => task.id === id ? {...task, ...update} : task));
+  }
+
+  async function runUploadTask(task) {
+    const controller = new AbortController();
+    updateUploadTask(task.id, {controller, status: "uploading", error: ""});
+    try {
+      const media = await resumeUpload(task.id, task.source, progress => updateUploadTask(task.id, {
+        ...progress,
+        status: progress.phase === "processing" ? "processing" : "uploading"
+      }), controller.signal);
+      const item = {...media, folderId: task.folderId};
+      setUploadLibrary(library => ({...library, uploads: [...library.uploads, item]}));
+      setUploadTasks(tasks => tasks.filter(current => current.id !== task.id));
+    } catch (error) {
+      if (error.name === "AbortError") updateUploadTask(task.id, {status: "paused", controller: null});
+      else updateUploadTask(task.id, {status: "failed", controller: null, error: error.message || "Не удалось загрузить видео."});
+    }
+  }
+
+  async function startBackgroundUpload(details, folderId = null) {
+    if (!canManage || typeof details.source === "string") return addUpload(details, folderId);
+    const session = await createUploadSession(details);
+    const task = {
+      id: session.id, title: details.title, source: details.source, folderId,
+      uploadedBytes: 0, totalBytes: details.source.size, status: "uploading", phase: "uploading", controller: null
+    };
+    setUploadTasks(current => [...current, task]);
+    void runUploadTask(task);
+  }
+
+  function pauseUploadTask(task) {
+    task.controller?.abort();
+  }
+
+  function resumeUploadTask(task) {
+    void runUploadTask(task);
+  }
+
+  function chooseUploadSource(task, source) {
+    if (source.size !== task.totalBytes || (task.original_filename && source.name.toLowerCase() !== task.original_filename.toLowerCase())) {
+      updateUploadTask(task.id, {error: "Выберите тот же файл: имя и размер должны совпадать."});
+      return;
+    }
+    updateUploadTask(task.id, {source, needsFile: false, error: ""});
+  }
+
+  async function cancelUploadTask(task) {
+    task.controller?.abort();
+    try {
+      await deleteUpload(task.id);
+      setUploadTasks(current => current.filter(item => item.id !== task.id));
+    } catch (error) {
+      updateUploadTask(task.id, {status: "failed", controller: null, error: error.message});
+    }
   }
 
   function createFolder(details, parentId) {
@@ -144,11 +223,12 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
     if (!canManage) return;
     const upload = uploads.find(item => item.id === film.id);
     if (!upload) return;
-    confirmVideoRemoval("Delete video", `Delete “${upload.title}” from My uploads?`, () => {
+    confirmVideoRemoval("Delete video", "Delete “" + upload.title + "” from My uploads?", async () => {
+      await deleteUpload(upload.id);
       if (isSaved(upload)) toggleFilm(upload);
       setUploadLibrary(library => ({...library, uploads: library.uploads.filter(item => item.id !== upload.id)}));
-      for (const url of [upload.url, ...Object.values(upload.tracks)]) {
-        if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+      for (const url of [upload.url, ...(upload.subtitles || []).map(track => track.url)]) {
+        if (url?.startsWith("blob:")) URL.revokeObjectURL(url);
       }
     });
   }
@@ -209,8 +289,8 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
       </p>}
       {bookmarkFailed && watch && <p role="status">Could not save the film. Try again.</p>}
       <Home catalog={catalog} hidden={!homeOpen} onUpload={canManage ? async details => {
-        const item = await addUpload(details);
-        location.hash = watchLink(item);
+        await startBackgroundUpload(details);
+        location.hash = "#/uploads";
       } : undefined}/>
       <Catalog catalog={catalog} canWatch={canManage} onDelete={account?.role === "admin" && catalogEditable ? confirmCatalogRemoval : undefined}
         hidden={Boolean(mode || watch) || active[0] !== "#/catalog"} query={catalogSearch}/>
@@ -222,8 +302,10 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
         onSave={(film, sourceId, word) => setCollections(state => saveWord(state, film, sourceId, word))}
         onRemove={id => setCollections(state => ({...state, words: state.words.filter(word => word.id !== id)}))}/>
         : active[0] === "#home" || active[0] === "#/catalog" ? null
-        : active[0] === "#/uploads" ? <Uploads catalog={catalog} uploads={uploads} request={uploadRequest} guest={!canManage}
-          onRequestHandled={() => setUploadRequest(null)} onUpload={addUpload} onDeleteUpload={confirmUploadRemoval} folders={uploadFolders}
+        : active[0] === "#/uploads" ? <Uploads catalog={catalog} uploads={uploads} tasks={uploadTasks} request={uploadRequest} guest={!canManage}
+          onRequestHandled={() => setUploadRequest(null)} onUpload={startBackgroundUpload} onPauseUpload={pauseUploadTask}
+          onResumeUpload={resumeUploadTask} onChooseUpload={chooseUploadSource} onCancelUpload={cancelUploadTask} onRetryUpload={resumeUploadTask}
+          onDeleteUpload={confirmUploadRemoval} folders={uploadFolders}
           activeFolderId={activeFolderId} onOpenFolder={setActiveFolderId} onDialog={setDialog}
           onCreateFolder={createFolder} onDeleteFolder={deleteFolder}/>
         : <Collections collections={collections} setCollections={setCollections} activeId={activeCollection}
