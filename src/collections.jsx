@@ -1,5 +1,5 @@
 import React, {useEffect, useRef, useState} from "react";
-import {formatTime, watchLink} from "./media.js";
+import {asset, formatTime, watchLink} from "./media.js";
 import {favorites} from "./collection-state.js";
 
 export function saveWord(state, film, sourceId, details) {
@@ -85,21 +85,54 @@ function ShareText({value}) {
   </>;
 }
 
-function WordRow({word, selecting, checked, onCheck, menu}) {
+function ContextText({text, term}) {
+  if (!term || !text) return text;
+  const needle = term.toLowerCase();
+  const haystack = text.toLowerCase();
+  const position = haystack.indexOf(needle);
+  if (position < 0) return text;
+  return <>{text.slice(0, position)}<mark className="word-highlight">{text.slice(position, position + term.length)}</mark>
+    {text.slice(position + term.length)}</>;
+}
+
+function WordRow({word, selecting, checked, onCheck, onTranslate, menu}) {
   const [expanded, setExpanded] = useState(false);
   return <li className="collection-word">
     <div className="collection-word-heading">
       {selecting && <input type="checkbox" aria-label={"Select " + word.word} checked={checked} onChange={onCheck}/>}
       <button type="button" aria-expanded={expanded} aria-controls={"word-context-" + word.id} onClick={() => setExpanded(!expanded)}>
         <span className="collection-word-line"><strong>{word.word}</strong><time dateTime={"PT" + Math.floor(word.time) + "S"}>{formatTime(word.time)}</time></span>
-        {word.translation && <span className="collection-word-preview" lang="ru">{word.translation}</span>}
+        {(word.translationTerm || word.translation) && <span className="collection-word-preview" lang="ru">{word.translationTerm || word.translation}</span>}
       </button>
       {menu}
     </div>
     <div id={"word-context-" + word.id} className="collection-word-detail">
       <div className="collection-context">
-        <h3>Context</h3><p>{word.context}</p>
-        {word.translation ? <p className="collection-translation" lang="ru">{word.translation}</p> : <p className="collection-word-source">Russian subtitles unavailable.</p>}
+        <h3>Context</h3>
+        <div className="collection-context-lines">
+          <p><ContextText text={word.context} term={word.word}/></p>
+          {word.translation && <p className="collection-translation" lang="ru">
+            <ContextText text={word.translation} term={word.translationTerm}/>
+          </p>}
+        </div>
+        {word.translation && <details className="collection-translate">
+          <summary>Translation options</summary>
+          <form key={word.translationTerm} onSubmit={event => {
+            event.preventDefault();
+            const term = new FormData(event.currentTarget).get("translationTerm").trim();
+            const field = event.currentTarget.elements.translationTerm;
+            if (term && !word.translation.toLowerCase().includes(term.toLowerCase())) {
+              field.setCustomValidity("Enter a word or phrase from the Russian subtitle.");
+              field.reportValidity();
+              return;
+            }
+            onTranslate(term);
+          }}>
+            <input aria-label="Highlight in Russian subtitle" name="translationTerm" maxLength={160}
+              defaultValue={word.translationTerm} placeholder="Highlight in Russian subtitle" onInput={event => event.currentTarget.setCustomValidity("")}/>
+            <button type="submit">Save</button>
+          </form>
+        </details>}
         <small className="collection-word-source">{word.title}</small>
       </div>
     </div>
@@ -117,7 +150,7 @@ export function Collections({collections, setCollections, activeId, onSelect, sa
   const group = collections.groups.find(item => item.id === activeId) || favorites;
   const words = collections.words.filter(word => word.groupId === group.id);
   const search = query.trim().toLowerCase();
-  const visible = words.filter(word => [word.word, word.translation, word.context].some(text => text?.toLowerCase().includes(search)));
+  const visible = words.filter(word => [word.word, word.translation, word.translationTerm, word.context].some(text => text?.toLowerCase().includes(search)));
   const selectedHere = words.filter(word => selected.includes(word.id));
 
   useEffect(() => {
@@ -181,12 +214,12 @@ export function Collections({collections, setCollections, activeId, onSelect, sa
 
   return <main id="collections-page" aria-label="Collections" ref={page}>
     <aside aria-label="Collection list">
-      <button type="button" id="create-collection" onClick={() => edit()}><span aria-hidden="true">＋</span> Create collection</button>
-      <ul id="collection-list">{collections.groups.map(item => {
+      <button type="button" id="create-collection" onClick={() => edit()}><img src={asset("recue-create-folder-icon.png")} alt=""/> Create collection</button>
+      <ul id="collection-list">{collections.groups.map((item, index) => {
         const entries = collections.words.filter(word => word.groupId === item.id);
         return <li key={item.id} className="collection-list-row">
           <button type="button" className="collection-pick" aria-current={item.id === group.id ? "true" : undefined} onClick={() => choose(item.id)}>
-            <span className="collection-folder" aria-hidden="true"/><span>{item.name}<small>{entries.length}</small></span>
+            <span className={"collection-icon tone-" + index % 4} aria-hidden="true"><span className={item.id === favorites.id ? "collection-bookmark" : "collection-folder"}/></span><span>{item.name}<small><img src={asset("recue-word-count-icon.png")} alt=""/>{entries.length}</small></span>
           </button>
           <Menu label={"Options for " + item.name}>
             {item.id !== favorites.id && <MenuAction run={() => edit(item)}>Rename</MenuAction>}
@@ -209,7 +242,7 @@ export function Collections({collections, setCollections, activeId, onSelect, sa
     </aside>
     <section className="collection-current" aria-labelledby="collection-title">
       <div className="collection-header">
-        <div className="collection-heading"><h1 id="collection-title">{group.name}</h1><span id="collection-count" aria-label={words.length + " saved words"}>{words.length}</span></div>
+        <div className="collection-heading"><h1 id="collection-title">{group.name}</h1><span id="collection-count" aria-label={words.length + " saved words"}>{words.length}<img src={asset("recue-word-count-icon.png")} alt=""/></span></div>
         <div className="collection-tools">
           <button type="button" id="collection-find" aria-label="Search words" aria-expanded={searchOpen} aria-controls="collection-search"
             onClick={() => { setSearchOpen(!searchOpen); if (searchOpen) setQuery(""); }}><i className="lens"/></button>
@@ -236,11 +269,13 @@ export function Collections({collections, setCollections, activeId, onSelect, sa
               const checked = event.target.checked;
               setSelected(current => checked ? [...current, word.id] : current.filter(id => id !== word.id));
             }}
+            onTranslate={translationTerm => setCollections(state => ({...state, words: state.words.map(item =>
+              item.id === word.id ? {...item, translationTerm} : item)}))}
             menu={<Menu label={"Options for " + word.word}>{moveMenu([word])}
               <MenuAction danger run={() => remove([word])}>Delete word</MenuAction>
             </Menu>}/>)}</ul>
         <details id="collection-translations" hidden={!words.some(word => word.translation)}>
-          <summary>Translation options</summary>
+          <summary>Subtitle display</summary>
           <label><input type="checkbox" id="collection-russian" checked={showRussian} onChange={event => setShowRussian(event.target.checked)}/> Show Russian context</label>
         </details>
       </div>

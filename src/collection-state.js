@@ -17,6 +17,7 @@ export function isCollectionState(state) {
         typeof word.sourceId !== "string" || typeof word.title !== "string" ||
         typeof word.context !== "string" ||
         (word.translation !== undefined && typeof word.translation !== "string") ||
+        (word.translationTerm !== undefined && typeof word.translationTerm !== "string") ||
         !Number.isFinite(word.time) || !groupIds.has(word.groupId) || wordIds.has(word.id)) return false;
     wordIds.add(word.id);
   }

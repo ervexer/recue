@@ -1,24 +1,31 @@
 import React, {useEffect, useRef, useState} from "react";
-import {asset, examples, films, genres, levels, mediaDetails, watchLink} from "./media.js";
+import {artwork, asset, levels as englishLevels, mediaDetails, watchLink} from "./media.js";
+import {folderPath, MAX_UPLOAD_FOLDER_DEPTH} from "./upload-folders.js";
 
-function FilmCard({film, uploaded = false}) {
-  const info = uploaded ? mediaDetails(film) : film;
-  const cover = uploaded ? info?.cover : film.image + ".jpg";
+function FilmCard({film, catalog, href = watchLink(film), uploaded = false, onDelete}) {
+  const info = uploaded ? mediaDetails(film, catalog) : film;
+  const cover = artwork(uploaded ? info?.cover : film.cover || film.image + ".jpg");
   const caption = uploaded && info?.seasons
     ? [info.genre, info.years, info.seasons + " seasons"].join(" · ")
     : !uploaded && film.image !== "the-dark-knight" ? info.genre + " · " + info.year : "";
-  return <a className={"card" + (uploaded ? " upload-card" : "")} href={watchLink(film)}>
-    {cover ? <img className={uploaded ? "upload-artwork" : undefined} src={asset(cover)} alt=""/> : <span className="upload-artwork" aria-hidden="true"/>}
+  const card = <a className={"card" + (uploaded ? " upload-card" : "")} href={href}>
+    {cover ? <img className={uploaded ? "upload-artwork" : undefined} src={cover} alt=""/> : <span className="upload-artwork" aria-hidden="true"/>}
     <span className="card-body">
       <span className="card-title">{film.title}{info?.level && <span className="badge" title={"Suggested English level " + info.level}>{info.level}</span>}</span>
       {caption && <small>{caption}</small>}
     </span>
   </a>;
+  return onDelete ? <div className="video-card">
+    {card}
+    <CardActions title={film.title} group={uploaded ? "upload-actions" : "catalog-actions"}
+      action={uploaded ? "Delete video" : "Delete from catalog"} onAction={() => onDelete(film)}/>
+  </div> : card;
 }
 
 const matchesQuery = (film, query) => (film.title + " " + film.genre).toLowerCase().includes(query.trim().toLowerCase());
 
-export function Home({searchRef, onUpload, hidden}) {
+export function Home({onUpload, hidden, catalog}) {
+  const {films, levels} = catalog;
   const [query, setQuery] = useState("");
   const [level, setLevel] = useState("");
   const [highlight, setHighlight] = useState("B1");
@@ -31,9 +38,11 @@ export function Home({searchRef, onUpload, hidden}) {
       <img className="poster" src={asset("hero.png")} alt="Did you catch that? RE:CUE / English through film"/>
       <div className="intro">
         <h1>Learn English through the films you watch and the lines you want remember</h1>
-        <p>Choose a film or upload your own. Click a phrase in the subtitles to hear it again, see the translation, and save it for later.</p>
+        <p>{onUpload
+          ? "Choose a film or upload your own. Click a phrase in the subtitles to hear it again, see the translation, and save it for later."
+          : "Browse films by title, genre, or English level."}</p>
         <label className="search"><i className="lens"/>
-          <input ref={searchRef} type="search" id="search" aria-label="Search films by title or genre"
+          <input type="search" id="search" aria-label="Search films by title or genre"
             placeholder="Search films by title or genre" value={query} onChange={event => {
               setQuery(event.target.value);
               setHighlight(level);
@@ -51,15 +60,15 @@ export function Home({searchRef, onUpload, hidden}) {
     </section>
     <section id="catalog" ref={recommendations}>
       <div className="section-heading"><h2>Films recommendations</h2><a id="all" href="#/catalog">Catalog <span aria-hidden="true">⟶</span></a></div>
-      <div className="shelf"><div id="films">{ordered.map(film => <FilmCard key={film.image} film={film}/>)}</div>
+      <div className="shelf"><div id="films">{ordered.map(film => <FilmCard key={film.image} film={film} href={onUpload ? undefined : "#/login"}/>)}</div>
         <button id="next" aria-label="Next film" hidden={matches.length < 2} onClick={() => setOffset((offset + 1) % matches.length)}>❯</button>
       </div>
       <p id="empty" hidden={matches.length > 0}>No films match your search.</p>
     </section>
-    <section className="upload" aria-labelledby="upload-heading">
+    {onUpload && <section className="upload" aria-labelledby="upload-heading">
       <UploadForm home onUpload={onUpload}/>
       <figure><img src={asset("cinema.png")} alt="A viewer watching a black-and-white film in a cinema"/><figcaption>RE:CUE</figcaption></figure>
-    </section>
+    </section>}
   </main>;
 }
 
@@ -87,66 +96,208 @@ function Filter({id, label, values, all, selected, onSelect}) {
   </details>;
 }
 
-export function Catalog({showSearch, searchRequest, hidden}) {
+export function Catalog({query, hidden, catalog, canWatch, onDelete}) {
+  const {films, genres, levels} = catalog;
   const [genre, setGenre] = useState("");
   const [level, setLevel] = useState("");
-  const [query, setQuery] = useState("");
-  const input = useRef(null);
-  useEffect(() => {
-    if (!hidden && showSearch && searchRequest) input.current.focus();
-  }, [hidden, showSearch, searchRequest]);
   const matches = films.filter(film => (!genre || film.genre === genre || film.genres.includes(genre)) &&
     (!level || film.level === level) && matchesQuery(film, query));
   return <main id="catalog-page" aria-label="Film catalog" hidden={hidden}>
     <div className="filters">
       <Filter id="genre-filter" label="Genre" values={genres} all="All genres" selected={genre} onSelect={setGenre}/>
       <Filter id="level-filter" label="English level" values={levels} all="All levels" selected={level} onSelect={setLevel}/>
-      <input ref={input} type="search" id="catalog-search" aria-label="Search the catalog" placeholder="Search films by title or genre"
-        hidden={!showSearch} value={query} onChange={event => setQuery(event.target.value)}/>
+
     </div>
     <section className="catalog-results" aria-label="Films">
-      <div className="catalog-grid">{matches.map(film => <FilmCard key={film.image} film={film}/>)}</div>
+      <div className="catalog-grid">{matches.map(film =>
+        <FilmCard key={film.image} film={film} href={canWatch ? undefined : "#/login"} onDelete={onDelete}/>)}</div>
       <p id="catalog-empty" role="status" hidden={matches.length > 0}>No films match these filters.</p>
     </section>
   </main>;
 }
 
-export function Uploads({uploads, request, onRequestHandled, onUpload}) {
-  const [open, setOpen] = useState(Boolean(request));
+function UploadFolderForm({folders, onCreate}) {
+  const [level, setLevel] = useState("");
+  return <form className="upload-folder-form" onSubmit={event => {
+    event.preventDefault();
+    const {folderName, description} = event.currentTarget.elements;
+    const name = folderName.value.trim();
+    if (!name || folders.some(folder => folder.name.toLowerCase() === name.toLowerCase())) {
+      folderName.setCustomValidity(name ? "A folder with this name already exists here." : "Enter a title.");
+      folderName.reportValidity();
+      return;
+    }
+    onCreate({name, description: description.value.trim(), level});
+  }}>
+    <label className="upload-folder-field">Title
+      <input name="folderName" placeholder="Enter a title" maxLength={80} required
+        onInput={event => event.currentTarget.setCustomValidity("")}/>
+    </label>
+    <label className="upload-folder-field">Description
+      <input name="description" placeholder="Enter a description" maxLength={240}/>
+    </label>
+    <fieldset>
+      <legend>Choose English level <small>Optional</small></legend>
+      <div className="levels">{englishLevels.map(value =>
+        <button key={value} type="button" aria-pressed={level === value}
+          onClick={() => setLevel(current => current === value ? "" : value)}>{value}</button>
+      )}</div>
+    </fieldset>
+    <button type="submit" className="upload-folder-confirm">Create folder</button>
+  </form>;
+}
+
+function CardActions({title, group = "upload-actions", action, onAction}) {
+  return <details className="card-menu" name={group}
+    onBlur={event => {
+      if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
+    }}
+    onKeyDown={event => {
+      if (event.key !== "Escape" || !event.currentTarget.open) return;
+      event.stopPropagation();
+      event.currentTarget.open = false;
+      event.currentTarget.querySelector("summary").focus();
+    }}>
+    <summary aria-label={`Options for ${title}`}>⋯</summary>
+    <div className="options">
+      <button type="button" onClick={event => {
+        const menu = event.currentTarget.closest("details");
+        menu.querySelector("summary").focus();
+        menu.open = false;
+        onAction();
+      }}>{action}</button>
+    </div>
+  </details>;
+}
+
+function UploadFolderCard({folder, onOpen, onDelete}) {
+  return <article className="card upload-folder-card">
+    <button type="button" className="upload-folder-open" onClick={() => onOpen(folder.id)}>
+      <span className="upload-folder-art" aria-hidden="true"/>
+      <span className="upload-folder-name">{folder.name}</span>
+      {(folder.description || folder.level) && <span className="upload-folder-meta">
+        {folder.description && <small>{folder.description}</small>}
+        {folder.level && <span className="badge" title={`English level ${folder.level}`}>{folder.level}</span>}
+      </span>}
+    </button>
+    <CardActions title={folder.name} action="Delete folder" onAction={() => onDelete(folder)}/>
+  </article>;
+}
+
+export function Uploads({uploads, request, onRequestHandled, onUpload, onDeleteUpload, catalog, folders,
+  activeFolderId, onOpenFolder, onDialog, onCreateFolder, onDeleteFolder, guest}) {
+  const [panel, setPanel] = useState(request ? "video" : null);
   const [formKey, setFormKey] = useState(0);
   const [title, setTitle] = useState(request?.title || "");
+  const page = useRef(null);
   const toolbar = useRef(null);
-  const toggle = useRef(null);
+  const uploadToggle = useRef(null);
+  const folderToggle = useRef(null);
+  useEffect(() => {
+    const closeMenus = event => {
+      for (const menu of page.current.querySelectorAll(".card-menu[open]")) {
+        if (!menu.contains(event.target)) menu.open = false;
+      }
+    };
+    document.addEventListener("pointerdown", closeMenus);
+    return () => document.removeEventListener("pointerdown", closeMenus);
+  }, []);
   useEffect(() => { if (request) onRequestHandled(); }, []);
   useEffect(() => {
-    if (!open) return;
-    if (title) toolbar.current.querySelector("#uploads-title")?.focus();
-    const close = event => { if (!toolbar.current.contains(event.target)) setOpen(false); };
-    document.addEventListener("click", close);
-    return () => document.removeEventListener("click", close);
-  }, [open, title]);
-  const cards = uploads.concat(examples.filter(example => !uploads.some(item => item.title.toLowerCase() === example.title.toLowerCase())));
-  return <main id="uploads-page" aria-label="My uploads">
+    if (!panel) return;
+    if (panel === "folder") toolbar.current.querySelector('[name="folderName"]')?.focus();
+    if (panel === "video" && title) toolbar.current.querySelector("#uploads-title")?.focus();
+    const close = event => { if (!toolbar.current.contains(event.target)) setPanel(null); };
+    document.addEventListener("pointerdown", close);
+    return () => document.removeEventListener("pointerdown", close);
+  }, [panel, title]);
+  const path = folderPath(folders, activeFolderId);
+  const activeFolder = path.at(-1);
+  const parentId = activeFolder?.id ?? null;
+  const visibleFolders = folders.filter(folder => folder.parentId === parentId);
+  const canCreateFolder = path.length < MAX_UPLOAD_FOLDER_DEPTH;
+  const cards = activeFolder ? uploads.filter(item => item.folderId === activeFolder.id)
+    : uploads.filter(item => !item.folderId).concat(catalog.examples.filter(example =>
+      !uploads.some(item => item.title.toLowerCase() === example.title.toLowerCase())
+    ));
+
+  function togglePanel(next) {
+    setPanel(current => current === next ? null : next);
+  }
+
+  function closePanel() {
+    setPanel(null);
+    (panel === "folder" ? folderToggle : uploadToggle).current?.focus();
+  }
+
+  function confirmDelete(folder) {
+    setPanel(null);
+    onDialog({
+      title: "Delete folder",
+      body: <div className="upload-folder-delete">
+        <p>Delete “{folder.name}” and its subfolders? Any videos inside will move to the parent folder.</p>
+        <div>
+          <button type="button" onClick={() => onDialog(null)}>Cancel</button>
+          <button type="button" onClick={() => { onDeleteFolder(folder); onDialog(null); }}>Delete folder</button>
+        </div>
+      </div>
+    });
+  }
+
+  function openFolder(id) {
+    setPanel(null);
+    onOpenFolder(id);
+  }
+
+  return <main ref={page} id="uploads-page" aria-label="My uploads">
     <div ref={toolbar} className="upload-toolbar" onKeyDown={event => {
-      if (event.key !== "Escape" || !open) return;
-      setOpen(false);
-      toggle.current.focus();
+      if (event.key !== "Escape" || !panel) return;
+      event.preventDefault();
+      closePanel();
     }}>
-      <button ref={toggle} className="upload-toggle" aria-expanded={open} aria-controls="upload-popover" onClick={() => setOpen(!open)}>
+      <button ref={uploadToggle} type="button" className="upload-toggle" aria-expanded={panel === "video"}
+        aria-controls="upload-popover" onClick={() => togglePanel("video")}>
         <img src={asset("upload.png")} alt=""/>Upload a film
       </button>
-      <div id="upload-popover" hidden={!open}>
-        <UploadForm key={formKey} initialTitle={title} onUpload={async data => {
-          await onUpload(data);
-          setOpen(false);
+      <div id="upload-popover" className="upload-popover" hidden={panel !== "video"}>
+        {!guest && <UploadForm key={formKey} initialTitle={title} onUpload={async data => {
+          await onUpload(data, parentId);
+          if (toolbar.current?.querySelector("#upload-popover").contains(document.activeElement)) uploadToggle.current.focus();
+          setPanel(current => current === "video" ? null : current);
           setTitle("");
           setFormKey(key => key + 1);
-          toggle.current.focus();
-        }}/>
+        }}/>}
       </div>
+      {canCreateFolder && <div className="upload-folder-trigger">
+        <button ref={folderToggle} type="button" className="upload-folder-toggle" aria-expanded={panel === "folder"}
+          aria-controls="folder-popover" onClick={() => togglePanel("folder")}>
+          <img src={asset("recue-create-folder-icon.png")} alt=""/>Create folder
+        </button>
+        <div id="folder-popover" className="upload-popover" hidden={panel !== "folder"}>
+          {panel === "folder" && <UploadFolderForm folders={visibleFolders} onCreate={details => {
+            onCreateFolder(details, parentId);
+            closePanel();
+          }}/>}
+        </div>
+      </div>}
     </div>
     <section className="uploads-results" aria-label="Videos">
-      <div className="catalog-grid" id="uploads-grid">{cards.map(film => <FilmCard key={film.id} film={film} uploaded/>)}</div>
+      {activeFolder && <div className="upload-folder-heading" aria-label="Folder path">
+        <button type="button" onClick={() => openFolder(null)}>My uploads</button>
+        {path.slice(0, -1).map(folder => <React.Fragment key={folder.id}>
+          <span aria-hidden="true">/</span>
+          <button type="button" onClick={() => openFolder(folder.id)}>{folder.name}</button>
+        </React.Fragment>)}
+        <span aria-hidden="true">/</span>
+        <h2>{activeFolder.name}</h2>
+        <CardActions title={activeFolder.name} action="Delete folder" onAction={() => confirmDelete(activeFolder)}/>
+      </div>}
+      <div className="catalog-grid" id="uploads-grid">
+        {visibleFolders.map(folder => <UploadFolderCard key={folder.id} folder={folder} onOpen={openFolder} onDelete={confirmDelete}/>)}
+        {cards.map(film => <FilmCard key={film.id} film={film} catalog={catalog} uploaded
+          href={guest ? "#/register" : undefined} onDelete={!guest && film.url ? onDeleteUpload : undefined}/>)}
+      </div>
+      {activeFolder && !visibleFolders.length && !cards.length && <p className="upload-folder-empty">Upload a film to add it to this folder.</p>}
     </section>
   </main>;
 }

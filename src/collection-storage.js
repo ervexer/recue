@@ -3,8 +3,9 @@ import {favorites, isCollectionState} from "./collection-state.js";
 
 const storageKey = "recue-collections-v1";
 const browserKey = "recue-collections-browser";
+let browserId;
 
-function readLocal() {
+export function readLocal() {
   try {
     const saved = JSON.parse(localStorage.getItem(storageKey));
     if (isCollectionState(saved)) return saved;
@@ -22,16 +23,28 @@ function writeLocal(collections) {
   }
 }
 
-function getBrowserId() {
+export function getBrowserId() {
+  if (browserId) return browserId;
   const id = crypto.randomUUID();
   try {
     const savedId = localStorage.getItem(browserKey);
-    if (savedId) return savedId;
+    if (savedId) return browserId = savedId;
     localStorage.setItem(browserKey, id);
   } catch {
     // The generated key still isolates this session.
   }
+  browserId = id;
   return id;
+}
+
+export function resetGuestStorage() {
+  browserId = crypto.randomUUID();
+  try {
+    localStorage.setItem(browserKey, browserId);
+    localStorage.removeItem(storageKey);
+  } catch {
+    // Keep the new guest key in this session when storage is unavailable.
+  }
 }
 
 async function requestCollections(id, update) {
@@ -55,13 +68,15 @@ function applyUpdates(base, updates) {
     groupIds.has(word.groupId) ? word : {...word, groupId: favorites.id})};
 }
 
-export function useCollections() {
-  const [store] = useState(() => ({base: readLocal(), pending: [], busy: false}));
+export function useCollections(useBrowserStorage, enabled) {
+  const [store] = useState(() => ({
+    base: useBrowserStorage ? readLocal() : {groups: [favorites], words: []}, pending: [], busy: false
+  }));
   const [collections, showCollections] = useState(store.base);
   const [failed, showFailure] = useState(false);
 
   async function sync() {
-    if (store.busy) return;
+    if (!enabled || store.busy) return;
     store.busy = true;
     try {
       if (store.configured === undefined) {
@@ -88,7 +103,7 @@ export function useCollections() {
             if (++conflicts >= 3) throw new Error("Collections changed in another tab");
             continue;
           }
-        } else {
+        } else if (useBrowserStorage) {
           writeLocal(next);
         }
 
@@ -107,9 +122,10 @@ export function useCollections() {
     }
   }
 
-  useEffect(() => { void sync(); }, []);
+  useEffect(() => { void sync(); }, [enabled]);
 
   function setCollections(update) {
+    if (!enabled) return;
     store.pending.push(update);
     showCollections(applyUpdates(store.base, store.pending));
     void sync();

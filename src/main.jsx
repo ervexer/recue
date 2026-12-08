@@ -4,9 +4,18 @@ import {asset, createUpload, getWatchRoute, watchLink} from "./media.js";
 import {Catalog, Home, Uploads} from "./pages.jsx";
 import {Collections, saveWord} from "./collections.jsx";
 import {useCollections} from "./collection-storage.js";
+import {useCatalog, useSavedVideos} from "./catalog-storage.js";
+import {AuthPage, useAccount} from "./auth.jsx";
 import {Watch} from "./watch.jsx";
+import {Profile, useProfile} from "./profile.jsx";
+import {folderPath, MAX_UPLOAD_FOLDER_DEPTH, removeUploadFolder} from "./upload-folders.js";
+import "./profile-collections.css";
 
 const tabs = [["#home", "Home"], ["#/catalog", "Catalog"], ["#/uploads", "My uploads"], ["#/collections", "Collections"]];
+
+function isPrivateRoute(hash) {
+  return hash === "#/profile" || hash.startsWith("#/watch/");
+}
 
 function Dialog({content, onClose}) {
   const ref = useRef(null);
@@ -16,48 +25,138 @@ function Dialog({content, onClose}) {
       if (ref.current.querySelector("input")) ref.current.querySelector("input").focus();
     } else if (ref.current.open) ref.current.close();
   }, [content]);
-  return <dialog ref={ref} aria-labelledby="panel-title" onClose={onClose}>
+  return <dialog ref={ref} aria-labelledby="panel-title" onCancel={event => {
+    event.preventDefault();
+    onClose();
+  }}>
     <button type="button" id="close" aria-label="Close" onClick={onClose}>×</button>
     <h2 id="panel-title">{content?.title}</h2><div id="panel">{content?.body}</div>
   </dialog>;
 }
 
-function App() {
-  const [hash, setHash] = useState(() => location.hash);
-  const [uploads, setUploads] = useState([]);
-  const [savedFilms, setSavedFilms] = useState([]);
-  const {collections, setCollections, failed, retry} = useCollections();
+function ConfirmVideoRemoval({title, message, onRemove, onClose}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function confirm() {
+    setBusy(true);
+    setError("");
+    try {
+      await onRemove();
+      onClose();
+    } catch (problem) {
+      setError(problem.message || "Could not delete the video. Try again.");
+      setBusy(false);
+    }
+  }
+
+  return <div className="removal-confirmation">
+    <p>{message}</p>
+    {error && <p role="alert">{error}</p>}
+    <div>
+      <button type="button" disabled={busy} onClick={onClose}>Cancel</button>
+      <button type="button" disabled={busy} onClick={confirm}>{busy ? "Deleting…" : title}</button>
+    </div>
+  </div>;
+}
+
+function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdateProfile}) {
+  const [{uploads, folders: uploadFolders}, setUploadLibrary] = useState({uploads: [], folders: []});
+  const canManage = Boolean(account);
+  const profileOpen = hash === "#/profile";
+  const {profile, update: updateProfile} = useProfile(account, onUpdateProfile);
+  const {catalog, editable: catalogEditable, removeFilm} = useCatalog();
+  const {savedFilms, isSaved, toggleFilm, bookmarkFailed} = useSavedVideos(catalog, uploads, canManage);
+  const {collections, setCollections, failed, retry} = useCollections(account?.development === true, canManage);
   const [activeCollection, setActiveCollection] = useState("favorites");
   const [dialog, setDialog] = useState(null);
   const [uploadRequest, setUploadRequest] = useState(null);
-  const [catalogSearchVisible, showCatalogSearch] = useState(false);
-  const [searchRequest, setSearchRequest] = useState(0);
+  const [catalogSearch, setCatalogSearch] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [activeFolderId, setActiveFolderId] = useState(null);
   const content = useRef(null);
-  const homeSearch = useRef(null);
+  const searchField = useRef(null);
+  const searchButton = useRef(null);
   const nextUpload = useRef(0);
-  const watch = getWatchRoute(hash, uploads);
+  const watch = getWatchRoute(hash, uploads, catalog);
   const active = tabs.find(([route]) => route === (watch?.back || hash)) || tabs[0];
+  const guestSection = !canManage && !mode && (hash === "#/uploads" || hash === "#/collections");
+  const homeOpen = !mode && !watch && !profileOpen && active[0] === "#home";
 
+  useEffect(() => { setDialog(null); }, [hash]);
   useEffect(() => {
-    const update = () => { setHash(location.hash); setDialog(null); };
-    window.addEventListener("hashchange", update);
-    return () => window.removeEventListener("hashchange", update);
-  }, []);
-  useEffect(() => {
-    document.title = watch?.film.title ? watch.film.title + " — RE:CUE"
-      : active[0] === "#home" ? "RE:CUE — English through film" : active[1] + " — RE:CUE";
+    const pageTitle = mode ? (mode === "register" ? "Create an account" : "Sign in")
+      : profileOpen ? "Profile" : watch?.film.title || active[1];
+    document.title = homeOpen ? "RE:CUE — English through film" : pageTitle + " — RE:CUE";
     content.current.scrollTop = 0;
-  }, [hash, active, watch?.film.title]);
+  }, [hash, active, watch?.film.title, mode, profileOpen, homeOpen]);
 
-  async function addUpload(details) {
+  useEffect(() => {
+    if (searchOpen) searchField.current.focus();
+  }, [searchOpen]);
+
+  function requireRegistration(event) {
+    if (!event.target.closest("button, a, summary")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    location.hash = "#/register";
+  }
+
+  async function addUpload(details, folderId = null) {
+    if (!canManage) return;
     const upload = await createUpload(details);
     const item = {...upload, id: nextUpload.current++};
-    setUploads(current => [...current, item]);
+    setUploadLibrary(library => ({
+      ...library,
+      uploads: [...library.uploads, {...item, folderId: library.folders.some(folder => folder.id === folderId) ? folderId : null}]
+    }));
     return item;
   }
 
-  function toggleFilm(film) {
-    setSavedFilms(current => current.includes(film) ? current.filter(item => item !== film) : [...current, film]);
+  function createFolder(details, parentId) {
+    if (!canManage) return;
+    const folder = {...details, id: crypto.randomUUID(), parentId};
+    setUploadLibrary(library => {
+      const parents = folderPath(library.folders, parentId);
+      if ((parentId && !parents.length) || parents.length >= MAX_UPLOAD_FOLDER_DEPTH) return library;
+      if (library.folders.some(item => item.parentId === parentId && item.name.toLowerCase() === folder.name.toLowerCase())) return library;
+      return {...library, folders: [...library.folders, folder]};
+    });
+  }
+
+  function deleteFolder(folder) {
+    if (folderPath(uploadFolders, activeFolderId).some(item => item.id === folder.id)) {
+      setActiveFolderId(folder.parentId);
+    }
+    setUploadLibrary(library => removeUploadFolder(library, folder));
+  }
+
+  function confirmVideoRemoval(title, message, onRemove) {
+    const close = () => setDialog(current => current === confirmation ? null : current);
+    const confirmation = {
+      title,
+      body: <ConfirmVideoRemoval title={title} message={message} onRemove={onRemove} onClose={close}/>
+    };
+    setDialog(confirmation);
+  }
+
+  function confirmUploadRemoval(film) {
+    if (!canManage) return;
+    const upload = uploads.find(item => item.id === film.id);
+    if (!upload) return;
+    confirmVideoRemoval("Delete video", `Delete “${upload.title}” from My uploads?`, () => {
+      if (isSaved(upload)) toggleFilm(upload);
+      setUploadLibrary(library => ({...library, uploads: library.uploads.filter(item => item.id !== upload.id)}));
+      for (const url of [upload.url, ...Object.values(upload.tracks)]) {
+        if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+      }
+    });
+  }
+
+  function confirmCatalogRemoval(film) {
+    if (account?.role !== "admin") return;
+    confirmVideoRemoval("Delete from catalog", `Remove “${film.title}” from the catalog for everyone?`,
+      () => removeFilm(film.image));
   }
 
   function requestUpload(title) {
@@ -65,45 +164,95 @@ function App() {
     location.hash = "#/uploads";
   }
 
-  function findFilms() {
-    if (!watch && active[0] === "#home") return homeSearch.current?.focus();
-    showCatalogSearch(true);
-    setSearchRequest(number => number + 1);
+  function closeSearch() {
+    setSearchOpen(false);
+    setCatalogSearch("");
+    searchButton.current.focus();
+  }
+
+  function findFilms(event) {
+    event.preventDefault();
+    if (!searchOpen) return setSearchOpen(true);
+    if (!catalogSearch.trim()) return closeSearch();
     location.hash = "#/catalog";
   }
 
-  return <>
-    <header>
+  return <div className="workspace">
+    <header className={mode ? "account-header" : undefined}>
       <a className="brand" href="#home"><img src={asset("white-flower-transparent.png")} alt=""/>RE:CUE</a>
       <nav aria-label="Main navigation">{tabs.map(([route, label]) =>
-        <a key={route} href={route} aria-current={active[0] === route ? "page" : undefined}>{label}</a>)}</nav>
+        <a key={route} href={route} aria-current={!mode && !profileOpen && active[0] === route ? "page" : undefined}>{label}</a>)}</nav>
       <div className="tools">
-        <button id="find" aria-label="Search films" onClick={findFilms}><i className="lens"/></button>
-        <button aria-label="Profile" onClick={() => setDialog({
-          title: "Profile", body: <><p>Local viewing session</p><div className="profile-links"><a href="#/uploads" onClick={() => setDialog(null)}>My uploads</a><a href="#/collections" onClick={() => setDialog(null)}>Collections</a></div></>
-        })}><img src={asset("profile-circle.png")} alt=""/></button>
+        <form className="header-search" role="search" onSubmit={findFilms} onKeyDown={event => {
+          if (event.key === "Escape" && searchOpen) {
+            event.preventDefault();
+            closeSearch();
+          }
+        }}>
+          <input ref={searchField} id="header-search-input" type="search" aria-label="Search films by title or genre"
+            placeholder="Search films" autoComplete="off" hidden={!searchOpen}
+            value={catalogSearch} onChange={event => setCatalogSearch(event.target.value)}/>
+          <button ref={searchButton} id="find" type="submit" aria-label="Search films"
+            aria-expanded={searchOpen} aria-controls="header-search-input"><i className="lens" aria-hidden="true"/></button>
+        </form>
+        {!canManage
+          ? <a className="guest-auth-link" href="#/login" aria-current={mode === "login" ? "page" : undefined}>Sign in</a>
+          : <a className="profile-link" aria-label="Profile" href="#/profile" aria-current={profileOpen ? "page" : undefined}>
+            <img src={asset("profile-circle.png")} alt=""/>
+          </a>}
       </div>
     </header>
-    <div id="page-content" role="region" aria-label="Page content" tabIndex={0} ref={content}>
-      {failed && (watch || active[0] === "#/collections") && <p role="status">
+    <div id="page-content" className={mode ? "account-content" : undefined} role="region" aria-label="Page content" tabIndex={0} ref={content}
+      onClickCapture={guestSection ? requireRegistration : undefined}>
+      {failed && !mode && (watch || active[0] === "#/collections") && <p role="status">
         Could not sync collections. <button type="button" onClick={retry}>Retry</button>
       </p>}
-      <Home hidden={Boolean(watch) || active[0] !== "#home"} searchRef={homeSearch} onUpload={async details => {
+      {bookmarkFailed && watch && <p role="status">Could not save the film. Try again.</p>}
+      <Home catalog={catalog} hidden={!homeOpen} onUpload={canManage ? async details => {
         const item = await addUpload(details);
         location.hash = watchLink(item);
-      }}/>
-      <Catalog hidden={Boolean(watch) || active[0] !== "#/catalog"} showSearch={catalogSearchVisible} searchRequest={searchRequest}/>
-      {watch ? <Watch key={hash} route={watch} collections={collections} saved={savedFilms.includes(watch.film)}
+      } : undefined}/>
+      <Catalog catalog={catalog} canWatch={canManage} onDelete={account?.role === "admin" && catalogEditable ? confirmCatalogRemoval : undefined}
+        hidden={Boolean(mode || watch) || active[0] !== "#/catalog"} query={catalogSearch}/>
+      {mode ? <AuthPage key={mode} mode={mode} onSubmit={onSubmitAccount}/>
+        : profileOpen ? <Profile account={account} profile={profile} update={updateProfile} onSignOut={onSignOut}
+        collections={collections} uploads={uploads}/>
+        : watch ? <Watch key={hash} route={watch} collections={collections} saved={isSaved(watch.film)}
         onToggleFilm={() => toggleFilm(watch.film)} onAddVideo={requestUpload} onSelectCollection={setActiveCollection}
         onSave={(film, sourceId, word) => setCollections(state => saveWord(state, film, sourceId, word))}
         onRemove={id => setCollections(state => ({...state, words: state.words.filter(word => word.id !== id)}))}/>
         : active[0] === "#home" || active[0] === "#/catalog" ? null
-        : active[0] === "#/uploads" ? <Uploads uploads={uploads} request={uploadRequest} onRequestHandled={() => setUploadRequest(null)} onUpload={addUpload}/>
+        : active[0] === "#/uploads" ? <Uploads catalog={catalog} uploads={uploads} request={uploadRequest} guest={!canManage}
+          onRequestHandled={() => setUploadRequest(null)} onUpload={addUpload} onDeleteUpload={confirmUploadRemoval} folders={uploadFolders}
+          activeFolderId={activeFolderId} onOpenFolder={setActiveFolderId} onDialog={setDialog}
+          onCreateFolder={createFolder} onDeleteFolder={deleteFolder}/>
         : <Collections collections={collections} setCollections={setCollections} activeId={activeCollection}
           onSelect={setActiveCollection} savedFilms={savedFilms} onDialog={setDialog}/>}
     </div>
     <Dialog content={dialog} onClose={() => setDialog(null)}/>
-  </>;
+  </div>;
+}
+
+function App() {
+  const [hash, setHash] = useState(() => location.hash);
+  const {account, submitAccount, signOut, updateAccount} = useAccount();
+  useEffect(() => {
+    const update = () => setHash(location.hash);
+    window.addEventListener("hashchange", update);
+    return () => window.removeEventListener("hashchange", update);
+  }, []);
+  const needsSignIn = account === null && isPrivateRoute(hash);
+  useEffect(() => {
+    if (!needsSignIn || location.hash !== hash) return;
+    history.replaceState(history.state, "", "#/login");
+    setHash("#/login");
+  }, [needsSignIn, hash]);
+
+  const route = needsSignIn ? "#/login" : hash;
+  const mode = route === "#/register" ? "register" : route === "#/login" ? "login" : null;
+  if (account === undefined && !mode) return null;
+  return <Workspace key={account?.id ?? "guest"} hash={route} mode={mode} account={account}
+    onSubmitAccount={submitAccount} onSignOut={signOut} onUpdateProfile={updateAccount}/>;
 }
 
 createRoot(document.getElementById("root")).render(<App/>);
