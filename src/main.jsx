@@ -94,6 +94,7 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
       setUploadLibrary(current => ({...current, uploads}));
       const tasks = pending.map(item => ({
         ...item, totalBytes: item.total_bytes || 0, uploadedBytes: item.uploaded_bytes || 0,
+        processingProgress: item.processing_progress ?? 0, processingStage: item.processing_stage || null,
         source: null, folderId: null, phase: item.status,
         status: item.status === "uploading" ? "paused" : item.status,
         needsFile: item.status === "uploading",
@@ -140,14 +141,21 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
 
   async function runUploadTask(task) {
     const controller = new AbortController();
-    updateUploadTask(task.id, {controller, status: "uploading", error: ""});
+    updateUploadTask(task.id, {
+      controller,
+      status: task.status === "processing" ? "processing" : "uploading",
+      error: ""
+    });
     try {
       const media = await resumeUpload(task.id, task.source, progress => updateUploadTask(task.id, {
         ...progress,
         status: progress.phase === "processing" ? "processing" : "uploading"
       }), controller.signal);
       const item = {...media, folderId: task.folderId};
-      setUploadLibrary(library => ({...library, uploads: [...library.uploads, item]}));
+      setUploadLibrary(library => ({
+        ...library,
+        uploads: [...library.uploads.filter(existing => existing.id !== item.id), item]
+      }));
       setUploadTasks(tasks => tasks.filter(current => current.id !== task.id));
     } catch (error) {
       if (error.name === "AbortError") updateUploadTask(task.id, {status: "paused", controller: null});
@@ -160,7 +168,9 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
     const session = await createUploadSession(details);
     const task = {
       id: session.id, title: details.title, source: details.source, folderId,
-      uploadedBytes: 0, totalBytes: details.source.size, status: "uploading", phase: "uploading", controller: null
+      uploadedBytes: 0, totalBytes: details.source.size,
+      processingProgress: 0, processingStage: null,
+      status: "uploading", phase: "uploading", controller: null
     };
     setUploadTasks(current => [...current, task]);
     void runUploadTask(task);
@@ -257,11 +267,15 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
     location.hash = "#/catalog";
   }
 
+  const activeUploadCount = uploadTasks.filter(task => task.status === "uploading" || task.status === "processing").length;
+
   return <div className="workspace">
     <header className={mode ? "account-header" : undefined}>
       <a className="brand" href="#home"><img src={asset("white-flower-transparent.png")} alt=""/>RE:CUE</a>
       <nav aria-label="Main navigation">{tabs.map(([route, label]) =>
-        <a key={route} href={route} aria-current={!mode && !profileOpen && active[0] === route ? "page" : undefined}>{label}</a>)}</nav>
+        <a key={route} href={route} aria-current={!mode && !profileOpen && active[0] === route ? "page" : undefined}>
+          {label}{route === "#/uploads" && activeUploadCount > 0 ? ` (${activeUploadCount})` : ""}
+        </a>)}</nav>
       <div className="tools">
         <form className="header-search" role="search" onSubmit={findFilms} onKeyDown={event => {
           if (event.key === "Escape" && searchOpen) {
@@ -300,6 +314,10 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
         : watch ? <Watch key={hash} route={watch} collections={collections} saved={isSaved(watch.film)}
         onToggleFilm={() => toggleFilm(watch.film)} onAddVideo={requestUpload} onSelectCollection={setActiveCollection}
         onSave={(film, sourceId, word) => setCollections(state => saveWord(state, film, sourceId, word))}
+        onMoveWord={(id, groupId) => setCollections(state => ({
+          ...state,
+          words: state.words.map(word => word.id === id ? {...word, groupId} : word)
+        }))}
         onRemove={id => setCollections(state => ({...state, words: state.words.filter(word => word.id !== id)}))}/>
         : active[0] === "#home" || active[0] === "#/catalog" ? null
         : active[0] === "#/uploads" ? <Uploads catalog={catalog} uploads={uploads} tasks={uploadTasks} request={uploadRequest} guest={!canManage}
@@ -309,7 +327,7 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
           activeFolderId={activeFolderId} onOpenFolder={setActiveFolderId} onDialog={setDialog}
           onCreateFolder={createFolder} onDeleteFolder={deleteFolder}/>
         : <Collections collections={collections} setCollections={setCollections} activeId={activeCollection}
-          onSelect={setActiveCollection} savedFilms={savedFilms} onDialog={setDialog}/>}
+          onSelect={setActiveCollection} savedFilms={savedFilms} uploads={uploads} catalog={catalog} onDialog={setDialog}/>}
     </div>
     <Dialog content={dialog} onClose={() => setDialog(null)}/>
   </div>;

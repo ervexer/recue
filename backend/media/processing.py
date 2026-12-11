@@ -6,6 +6,9 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from dotenv import load_dotenv
@@ -45,6 +48,10 @@ class MediaProcessingError(Exception):
     pass
 
 
+class MediaProcessingCancelled(MediaProcessingError):
+    pass
+
+
 def _binary(name: str) -> str:
     found = shutil.which(name)
     if not found and os.name == "nt":
@@ -59,30 +66,194 @@ def _binary(name: str) -> str:
     return found
 
 
-def _run(command: list[str], *, timeout: int = 6 * 60 * 60, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+def _terminate_process(process: subprocess.Popen[str]) -> None:
+    if process.poll() is not None:
+        return
     try:
-        result = subprocess.run(
-            command, check=True, capture_output=True, text=True, timeout=timeout,
-            encoding="utf-8", errors="replace", cwd=str(cwd) if cwd else None,
+        process.terminate()
+        process.wait(timeout=5)
+    except Exception:
+        try:
+            process.kill()
+            process.wait(timeout=5)
+        except Exception:
+            pass
+
+
+def _run(
+    command: list[str],
+    *,
+    timeout: int = 6 * 60 * 60,
+    cwd: Path | None = None,
+    cancel_event: threading.Event | None = None,
+) -> subprocess.CompletedProcess[str]:
+    if cancel_event and cancel_event.is_set():
+        raise MediaProcessingCancelled("Обработка видео отменена.")
+    try:
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(cwd) if cwd else None,
         )
     except FileNotFoundError as error:
         raise MediaProcessingError(
             "На сервере не найден FFmpeg/FFprobe. Установите FFmpeg и добавьте ffmpeg и ffprobe в PATH."
         ) from error
-    except subprocess.TimeoutExpired as error:
-        raise MediaProcessingError("Обработка видео превысила допустимое время.") from error
-    except subprocess.CalledProcessError as error:
-        details = (error.stderr or "").strip().splitlines()
+
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+
+    def _drain(stream, bucket: list[str]) -> None:
+        if stream is None:
+            return
+        try:
+            bucket.append(stream.read())
+        finally:
+            stream.close()
+
+    out_thread = threading.Thread(target=_drain, args=(process.stdout, stdout_chunks), daemon=True)
+    err_thread = threading.Thread(target=_drain, args=(process.stderr, stderr_chunks), daemon=True)
+    out_thread.start()
+    err_thread.start()
+
+    deadline = time.monotonic() + timeout
+    while process.poll() is None:
+        if cancel_event and cancel_event.is_set():
+            _terminate_process(process)
+            out_thread.join(timeout=2)
+            err_thread.join(timeout=2)
+            raise MediaProcessingCancelled("Обработка видео отменена.")
+        if time.monotonic() > deadline:
+            _terminate_process(process)
+            out_thread.join(timeout=2)
+            err_thread.join(timeout=2)
+            raise MediaProcessingError("Обработка видео превысила допустимое время.")
+        time.sleep(0.15)
+
+    out_thread.join(timeout=5)
+    err_thread.join(timeout=5)
+    stdout = "".join(stdout_chunks)
+    stderr = "".join(stderr_chunks)
+    if process.returncode != 0:
+        details = stderr.strip().splitlines()
         message = details[-1] if details else "FFmpeg не смог обработать один из потоков."
-        raise MediaProcessingError(message[:500]) from error
-    return result
+        raise MediaProcessingError(message[:500])
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
-def probe(source: Path) -> dict[str, Any]:
+def _parse_out_time_seconds(key: str, value: str) -> float | None:
+    try:
+        if key in ("out_time_us", "out_time_ms"):
+            raw = int(value)
+            if raw < 0:
+                return None
+            return raw / 1_000_000.0
+        if key == "out_time":
+            parts = value.strip().split(":")
+            if len(parts) == 3:
+                return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+    except ValueError:
+        return None
+    return None
+
+
+def _run_ffmpeg_with_progress(
+    command: list[str],
+    *,
+    duration: float,
+    on_fraction: Callable[[float], None] | None = None,
+    timeout: int = 6 * 60 * 60,
+    cwd: Path | None = None,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    if cancel_event and cancel_event.is_set():
+        raise MediaProcessingCancelled("Обработка видео отменена.")
+    try:
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(cwd) if cwd else None,
+        )
+    except FileNotFoundError as error:
+        raise MediaProcessingError(
+            "На сервере не найден FFmpeg/FFprobe. Установите FFmpeg и добавьте ffmpeg и ffprobe в PATH."
+        ) from error
+
+    stderr_chunks: list[str] = []
+
+    def _drain_err() -> None:
+        if process.stderr is None:
+            return
+        try:
+            stderr_chunks.append(process.stderr.read())
+        finally:
+            process.stderr.close()
+
+    def _read_progress() -> None:
+        if process.stdout is None:
+            return
+        last_reported = -1.0
+        try:
+            for line in process.stdout:
+                if cancel_event and cancel_event.is_set():
+                    break
+                if "=" not in line:
+                    continue
+                key, value = line.strip().split("=", 1)
+                if key == "progress" and value == "end":
+                    if on_fraction:
+                        on_fraction(1.0)
+                    continue
+                if duration > 0 and key in ("out_time_us", "out_time_ms", "out_time"):
+                    seconds = _parse_out_time_seconds(key, value)
+                    if seconds is not None:
+                        fraction = max(0.0, min(1.0, seconds / duration))
+                        if on_fraction and (fraction - last_reported >= 0.01 or fraction >= 1.0):
+                            last_reported = fraction
+                            on_fraction(fraction)
+        finally:
+            process.stdout.close()
+
+    out_thread = threading.Thread(target=_read_progress, daemon=True)
+    err_thread = threading.Thread(target=_drain_err, daemon=True)
+    out_thread.start()
+    err_thread.start()
+
+    deadline = time.monotonic() + timeout
+    while process.poll() is None:
+        if cancel_event and cancel_event.is_set():
+            _terminate_process(process)
+            out_thread.join(timeout=2)
+            err_thread.join(timeout=2)
+            raise MediaProcessingCancelled("Обработка видео отменена.")
+        if time.monotonic() > deadline:
+            _terminate_process(process)
+            out_thread.join(timeout=2)
+            err_thread.join(timeout=2)
+            raise MediaProcessingError("Обработка видео превысила допустимое время.")
+        time.sleep(0.2)
+
+    out_thread.join(timeout=5)
+    err_thread.join(timeout=5)
+    if process.returncode != 0:
+        details = "".join(stderr_chunks).strip().splitlines()
+        message = details[-1] if details else "FFmpeg не смог обработать один из потоков."
+        raise MediaProcessingError(message[:500])
+
+
+def probe(source: Path, *, cancel_event: threading.Event | None = None) -> dict[str, Any]:
     result = _run([
         _binary("ffprobe"), "-v", "error", "-show_format", "-show_streams",
         "-of", "json", str(source),
-    ], timeout=120)
+    ], timeout=120, cancel_event=cancel_event)
     try:
         return json.loads(result.stdout)
     except json.JSONDecodeError as error:
@@ -124,9 +295,21 @@ def normalize_sidecar(content: bytes, name: str, out_path: Path) -> None:
     out_path.write_text(text + "\n", encoding="utf-8")
 
 
-def process_upload(upload_dir: Path, upload_id: str, source_name: str) -> dict[str, Any]:
+def process_upload(
+    upload_dir: Path,
+    upload_id: str,
+    source_name: str,
+    *,
+    on_progress: Callable[[str, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    def _report(stage: str, percent: int) -> None:
+        if on_progress:
+            on_progress(stage, max(0, min(100, int(percent))))
+
     source = upload_dir / source_name
-    info = probe(source)
+    _report("probing", 2)
+    info = probe(source, cancel_event=cancel_event)
     streams = info.get("streams", [])
     videos = [
         stream for stream in streams
@@ -147,27 +330,33 @@ def process_upload(upload_dir: Path, upload_id: str, source_name: str) -> dict[s
         for stream in subtitles if stream not in supported
     ]
 
+    _report("poster", 5)
     poster = upload_dir / "poster.jpg"
     poster_seek = min(300.0, max(1.0, duration * 0.4)) if duration else 5.0
     _run([
         _binary("ffmpeg"), "-nostdin", "-v", "error", "-y", "-ss", str(poster_seek), "-i", str(source),
         "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2", "-q:v", "3", str(poster),
-    ], timeout=3 * 60)
+    ], timeout=3 * 60, cancel_event=cancel_event)
 
     extracted: list[dict[str, Any]] = []
+    if supported:
+        _report("subtitles", 8)
     for index, stream in enumerate(supported):
         filename = f"subtitle-{index}.vtt"
         try:
             _run([
                 _binary("ffmpeg"), "-nostdin", "-v", "error", "-y", "-i", str(source),
                 "-map", f"0:{stream['index']}", "-c:s", "webvtt", str(upload_dir / filename),
-            ], timeout=30 * 60)
+            ], timeout=30 * 60, cancel_event=cancel_event)
             extracted.append({
                 "id": f"embedded-{index}", "lang": _language(stream), "label": _label(stream),
                 "url": f"/api/uploads/{upload_id}/files/{filename}",
             })
+        except MediaProcessingCancelled:
+            raise
         except MediaProcessingError as error:
             warnings.append(f"Не удалось преобразовать субтитры «{_label(stream)}»: {error}")
+        _report("subtitles", 8 + int(7 * (index + 1) / len(supported)))
 
     manual: list[dict[str, Any]] = []
     for item in _read_json(upload_dir / "manual-subtitles.json", []):
@@ -194,6 +383,7 @@ def process_upload(upload_dir: Path, upload_id: str, source_name: str) -> dict[s
         variant += f",name:{height}p"
         var_map.append(variant)
 
+    default_audio = 0
     if audios:
         default_audio = next(
             (index for index, stream in enumerate(audios) if (stream.get("disposition") or {}).get("default")),
@@ -208,20 +398,24 @@ def process_upload(upload_dir: Path, upload_id: str, source_name: str) -> dict[s
                 rendition += ",default:yes"
             var_map.append(rendition)
 
+    _report("transcoding", 15)
     playlist = upload_dir / "master.m3u8"
-    _run([
-        _binary("ffmpeg"), "-nostdin", "-v", "error", "-y", "-i", str(source),
+    _run_ffmpeg_with_progress([
+        _binary("ffmpeg"), "-nostdin", "-v", "error", "-nostats", "-progress", "pipe:1",
+        "-y", "-i", str(source),
         "-filter_complex", ";".join(filters),
         *maps,
-        "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000",
         "-f", "hls", "-hls_time", "6", "-hls_playlist_type", "vod",
         "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init_%v.mp4",
         "-hls_segment_filename", str(upload_dir / "segment_%v_%06d.m4s"),
         "-hls_flags", "independent_segments", "-master_pl_name", "master.m3u8",
         "-var_stream_map", " ".join(var_map), str(upload_dir / "stream_%v.m3u8"),
-    ], cwd=upload_dir)
+    ], duration=duration, on_fraction=lambda fraction: _report("transcoding", 15 + int(84 * fraction)),
+        cwd=upload_dir, cancel_event=cancel_event)
 
+    _report("finalizing", 99)
     audio_tracks = []
     for index, stream in enumerate(audios):
         audio_tracks.append({
@@ -231,6 +425,8 @@ def process_upload(upload_dir: Path, upload_id: str, source_name: str) -> dict[s
         })
     return {
         "status": "ready",
+        "processing_stage": "ready",
+        "processing_progress": 100,
         "hls": f"/api/uploads/{upload_id}/files/{playlist.name}",
         "poster": f"/api/uploads/{upload_id}/files/{poster.name}",
         "audio": audio_tracks,

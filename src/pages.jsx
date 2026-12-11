@@ -1,10 +1,10 @@
 import React, {useEffect, useRef, useState} from "react";
-import {artwork, asset, levels as englishLevels, mediaDetails, watchLink} from "./media.js";
+import {artwork, asset, isYouTubeUrl, levels as englishLevels, mediaDetails, watchLink} from "./media.js";
 import {folderPath, MAX_UPLOAD_FOLDER_DEPTH} from "./upload-folders.js";
 
 function FilmCard({film, catalog, href = watchLink(film), uploaded = false, onDelete}) {
   const info = uploaded ? mediaDetails(film, catalog) : film;
-  const cover = artwork(uploaded ? info?.cover : film.cover || film.image + ".jpg");
+  const cover = artwork(uploaded ? (info?.cover || film.poster) : film.cover || film.image + ".jpg");
   const caption = uploaded && info?.seasons
     ? [info.genre, info.years, info.seasons + " seasons"].join(" · ")
     : !uploaded && film.image !== "the-dark-knight" ? info.genre + " · " + info.year : "";
@@ -185,15 +185,32 @@ function UploadFolderCard({folder, onOpen, onDelete}) {
 }
 
 function UploadProgressCard({task, onPause, onResume, onCancel, onChoose}) {
-  const percent = task.totalBytes ? Math.min(100, Math.floor(task.uploadedBytes * 100 / task.totalBytes)) : 0;
+  const uploadPercent = task.totalBytes ? Math.min(100, Math.floor((task.uploadedBytes || 0) * 100 / task.totalBytes)) : 0;
+  const processingPercent = typeof task.processingProgress === "number" ? Math.max(0, Math.min(100, Math.floor(task.processingProgress))) : 0;
   const size = value => value < 1024 ** 3 ? (value / 1024 ** 2).toFixed(0) + " MB" : (value / 1024 ** 3).toFixed(2) + " GB";
-  const label = task.status === "processing" ? "Processing video and tracks…"
+  const stageLabels = {
+    queued: "Queued for processing…",
+    probing: "Inspecting video streams…",
+    poster: "Generating cover image…",
+    subtitles: "Extracting subtitles…",
+    transcoding: "Processing video",
+    finalizing: "Finalizing playback…"
+  };
+  const processingText = task.processingStage && stageLabels[task.processingStage]
+    ? (processingPercent > 0 ? stageLabels[task.processingStage].replace(/…$/, "") + " · " + processingPercent + "%" : stageLabels[task.processingStage])
+    : (processingPercent > 0 ? "Processing video · " + processingPercent + "%" : "Processing video and tracks…");
+  const label = task.status === "processing" ? processingText
     : task.status === "paused" ? "Upload paused"
-      : task.status === "failed" ? "Upload needs attention" : "Uploading video · " + percent + "%";
+      : task.status === "failed" ? "Upload needs attention" : "Uploading video · " + uploadPercent + "%";
+  const progressValue = task.status === "processing"
+    ? (processingPercent > 0 ? processingPercent : undefined)
+    : uploadPercent;
   return <article className="upload-progress-card" aria-label={task.title + ": " + label}>
     <div className="upload-progress-heading"><strong>{task.title}</strong><span>{label}</span></div>
-    <progress max="100" value={task.status === "processing" ? undefined : percent} aria-label={label}/>
-    {task.status !== "processing" && <small>{size(task.uploadedBytes || 0)} / {size(task.totalBytes)}</small>}
+    <progress max="100" value={progressValue} aria-label={label}/>
+    {task.status === "processing"
+      ? <small>Uploaded {size(task.totalBytes || 0)} · {processingPercent}%</small>
+      : <small>{size(task.uploadedBytes || 0)} / {size(task.totalBytes || 0)}</small>}
     {task.error && <p role="alert">{task.error}</p>}
     <div className="upload-progress-actions">
       {task.status === "uploading" && <button type="button" onClick={() => onPause(task)}>Pause</button>}
@@ -202,7 +219,7 @@ function UploadProgressCard({task, onPause, onResume, onCancel, onChoose}) {
       {(task.status === "paused" || task.status === "failed") && <button type="button" onClick={() => onResume(task)}>
         {task.status === "paused" ? "Resume" : "Retry"}
       </button>}
-      <button type="button" disabled={task.status === "processing"} onClick={() => onCancel(task)}>Cancel</button>
+      <button type="button" onClick={() => onCancel(task)}>Cancel</button>
     </div>
   </article>;
 }
@@ -341,9 +358,10 @@ function UploadForm({home = false, initialTitle = "", onUpload}) {
     const form = event.currentTarget;
     const title = form.elements.title.value.trim();
     const source = isLink ? form.elements.url.value.trim() : files.video;
-    if (!title || (isLink && !/^https?:\/\//i.test(source))) {
-      setError(!title ? "Enter a film title." : "Enter a direct video link starting with http:// or https://.");
-      form.elements[!title ? "title" : "url"].focus();
+    const youtube = isLink && isYouTubeUrl(source);
+    if ((!title && !youtube) || (isLink && !/^https?:\/\//i.test(source))) {
+      setError(!title && !youtube ? "Enter a film title." : "Enter a YouTube or direct video link starting with http:// or https://.");
+      form.elements[!title && !youtube ? "title" : "url"].focus();
       return;
     }
     setBusy(true);
@@ -383,13 +401,13 @@ function UploadForm({home = false, initialTitle = "", onUpload}) {
     <form id={home ? "upload-form" : "uploads-form"} onSubmit={submit} onInput={() => setError("")}>
       {home && <><h2 id="upload-heading">Upload a film</h2><p>Watch your video with subtitles and save phrases as you go.</p></>}
       <label className="title-label" htmlFor={id}>Film title</label>
-      <input id={id} name="title" placeholder="Enter a title" defaultValue={initialTitle} required/>
+      <input id={id} name="title" placeholder={isLink ? "Optional for YouTube links" : "Enter a title"} defaultValue={initialTitle} required={!isLink}/>
       <label className="drop" id={home ? undefined : "uploads-drop"} hidden={isLink} onDragOver={event => event.preventDefault()} onDrop={drop}>
         <input type="file" name="video" accept=".mp4,.mov,.mkv,.webm,.m4v,.avi,video/*" aria-label="Video file" disabled={isLink} required={!isLink} onChange={fileChange}/>
         <img src={asset("upload.png")} alt=""/><span>{files.video?.name || "Choose a video or drop it here"}</span><small>MP4, MOV, MKV, WebM or AVI</small>
       </label>
       {!home && <div className="upload-link" hidden={!isLink}>
-        <input type="url" name="url" aria-label="Direct video link" placeholder="Paste a video link" disabled={!isLink} required={isLink}/>
+        <input type="url" name="url" aria-label="YouTube or direct video link" placeholder="Paste a YouTube or video link" disabled={!isLink} required={isLink}/>
         <button type="submit" aria-label="Add linked video" disabled={busy || !isLink}><img src={asset("upload.png")} alt=""/></button>
       </div>}
       {[["en", "English", "paperclip.png"], ["ru", "Russian", "plus.png"]].map(([name, language, icon]) => {
@@ -398,8 +416,8 @@ function UploadForm({home = false, initialTitle = "", onUpload}) {
           <img src={asset(icon)} alt=""/>
         </label>;
       })}
-      {home ? <div className="actions"><button type="submit" disabled={busy}>Upload a film</button><a href="#/uploads">My uploads</a></div>
-        : <button type="submit" className="upload-save" disabled={busy || isLink} hidden={isLink || !files.video}>Upload a film</button>}
+      {home ? <div className="actions"><button type="submit" disabled={busy}>{busy ? "Starting…" : "Upload a film"}</button><a href="#/uploads">My uploads</a></div>
+        : <button type="submit" className="upload-save" disabled={busy || isLink} hidden={isLink || !files.video}>{busy ? "Starting…" : "Upload a film"}</button>}
       {error && <p className="upload-error" role="alert">{error}</p>}
     </form>
   </>;

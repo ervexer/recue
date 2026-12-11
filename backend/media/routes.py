@@ -5,19 +5,22 @@ import json
 import re
 import shutil
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from ..auth import account_for, authenticated_profile, browser_id, private_session, same_origin, valid_dev_session
 from .processing import (
     MAX_SUBTITLE_BYTES, MAX_UPLOAD_BYTES, MEDIA_ROOT, VIDEO_EXTENSIONS,
-    MediaProcessingError, normalize_sidecar, process_upload,
+    MediaProcessingCancelled, MediaProcessingError, normalize_sidecar, process_upload,
 )
+from .youtube import extract_youtube_id, import_youtube_video
 
 router = APIRouter(prefix="/api/uploads", tags=["uploads"])
 catalog_media_router = APIRouter(prefix="/api/catalog", tags=["catalog media"])
@@ -26,7 +29,19 @@ BrowserKey = Annotated[UUID, Depends(browser_id)]
 UPLOAD_ID = re.compile(r"^[0-9a-f]{32}$")
 SIDECAR_TYPES = {".srt", ".vtt"}
 CHUNK_BYTES = 8 * 1024 * 1024
-_CHUNK_LOCK = threading.Lock()
+_LOCKS_GUARD = threading.Lock()
+_UPLOAD_LOCKS: dict[str, threading.Lock] = {}
+_JOBS_LOCK = threading.Lock()
+_ACTIVE_JOBS: dict[str, tuple[threading.Thread, threading.Event]] = {}
+
+
+def _upload_lock(upload_id: str) -> threading.Lock:
+    with _LOCKS_GUARD:
+        lock = _UPLOAD_LOCKS.get(upload_id)
+        if lock is None:
+            lock = threading.Lock()
+            _UPLOAD_LOCKS[upload_id] = lock
+        return lock
 
 
 def _manifest_path(upload_id: str) -> Path:
@@ -35,19 +50,46 @@ def _manifest_path(upload_id: str) -> Path:
     return MEDIA_ROOT / upload_id / "meta.json"
 
 
+def _read_manifest_raw(path: Path) -> dict | None:
+    for attempt in range(5):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except PermissionError:
+            if attempt == 4:
+                return None
+            time.sleep(0.02 * (attempt + 1))
+        except (OSError, json.JSONDecodeError):
+            return None
+    return None
+
+
 def _read_manifest(upload_id: str) -> dict:
     path = _manifest_path(upload_id)
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        raise HTTPException(404, "Video not found") from None
+    with _upload_lock(upload_id):
+        manifest = _read_manifest_raw(path)
+    if manifest is None:
+        raise HTTPException(404, "Video not found")
+    return manifest
+
+
+def _write_manifest_unlocked(upload_dir: Path, manifest: dict) -> None:
+    path = upload_dir / "meta.json"
+    temporary = upload_dir / f"meta.{threading.get_ident()}.tmp"
+    temporary.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    for attempt in range(5):
+        try:
+            temporary.replace(path)
+            return
+        except PermissionError:
+            if attempt == 4:
+                temporary.unlink(missing_ok=True)
+                raise
+            time.sleep(0.02 * (attempt + 1))
 
 
 def _write_manifest(upload_dir: Path, manifest: dict) -> None:
-    path = upload_dir / "meta.json"
-    temporary = upload_dir / "meta.tmp"
-    temporary.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
-    temporary.replace(path)
+    with _upload_lock(upload_dir.name):
+        _write_manifest_unlocked(upload_dir, manifest)
 
 
 def _owner(request: Request, key: UUID, token: bytes) -> tuple[str, int | None]:
@@ -99,8 +141,9 @@ def _media_owner(request: Request, token: bytes) -> tuple[str | None, bool]:
 def _public_manifest(manifest: dict) -> dict:
     return {
         key: manifest[key] for key in (
-            "id", "title", "status", "url", "hls", "audio", "subtitles", "warnings", "duration",
+            "id", "title", "status", "url", "hls", "poster", "audio", "subtitles", "warnings", "duration",
             "wordSourceId", "error", "uploaded_bytes", "total_bytes", "source_name", "original_filename",
+            "processing_progress", "processing_stage", "created_at", "youtube_id", "source_type",
         ) if key in manifest
     }
 
@@ -141,21 +184,108 @@ def _set_database_status(database, manifest: dict, status: str, duration: float 
         )
 
 
-def _process_in_background(upload_id: str, database) -> None:
+def _process_in_background(upload_id: str, database, cancel_event: threading.Event) -> None:
     upload_dir = MEDIA_ROOT / upload_id
+    manifest: dict | None = None
+    last_write = 0.0
+    last_state: tuple[str, int] | None = None
+
+    def _update_progress(stage: str, percent: int) -> None:
+        nonlocal last_write, last_state
+        if cancel_event.is_set() or manifest is None:
+            return
+        now = time.monotonic()
+        state = (stage, percent)
+        if state == last_state:
+            return
+        if last_state is not None and stage == last_state[0] and percent < 100 and (now - last_write) < 0.75:
+            return
+        last_write = now
+        last_state = state
+        manifest["processing_stage"] = stage
+        manifest["processing_progress"] = percent
+        try:
+            _write_manifest(upload_dir, manifest)
+        except OSError:
+            pass
+
     try:
-        manifest = json.loads((upload_dir / "meta.json").read_text(encoding="utf-8"))
-        result = process_upload(upload_dir, upload_id, manifest["source_name"])
+        with _upload_lock(upload_id):
+            manifest = _read_manifest_raw(upload_dir / "meta.json")
+        if manifest is None or cancel_event.is_set():
+            return
+        result = process_upload(
+            upload_dir,
+            upload_id,
+            manifest["source_name"],
+            on_progress=_update_progress,
+            cancel_event=cancel_event,
+        )
+        if cancel_event.is_set():
+            return
         manifest.update(result)
         manifest.pop("error", None)
+    except MediaProcessingCancelled:
+        return
     except Exception as error:
+        if manifest is None or cancel_event.is_set():
+            return
         manifest.update(status="failed", error=str(error)[:500])
-    _write_manifest(upload_dir, manifest)
+    finally:
+        with _JOBS_LOCK:
+            current = _ACTIVE_JOBS.get(upload_id)
+            if current and current[1] is cancel_event:
+                _ACTIVE_JOBS.pop(upload_id, None)
+
+    if cancel_event.is_set() or not upload_dir.exists():
+        return
+    try:
+        _write_manifest(upload_dir, manifest)
+    except OSError:
+        return
     try:
         _set_database_status(database, manifest, manifest["status"], manifest.get("duration"))
     except Exception:
         # The media files remain available; status is still recoverable from its manifest.
         pass
+
+
+def _start_background_processing(upload_id: str, database) -> None:
+    with _JOBS_LOCK:
+        existing = _ACTIVE_JOBS.get(upload_id)
+        if existing and existing[0].is_alive() and not existing[1].is_set():
+            return
+        cancel_event = threading.Event()
+        worker = threading.Thread(
+            target=_process_in_background,
+            args=(upload_id, database, cancel_event),
+            name=f"recue-media-{upload_id[:8]}",
+            daemon=True,
+        )
+        _ACTIVE_JOBS[upload_id] = (worker, cancel_event)
+        worker.start()
+
+
+def _cancel_background_processing(upload_id: str) -> None:
+    with _JOBS_LOCK:
+        entry = _ACTIVE_JOBS.get(upload_id)
+    if not entry:
+        return
+    worker, cancel_event = entry
+    cancel_event.set()
+    worker.join(timeout=8.0)
+
+
+def _ensure_processing_running(upload_id: str, directory: Path, manifest: dict, database) -> None:
+    if manifest.get("status") != "processing":
+        return
+    with _JOBS_LOCK:
+        entry = _ACTIVE_JOBS.get(upload_id)
+        if entry and entry[0].is_alive() and not entry[1].is_set():
+            return
+    source = directory / manifest.get("source_name", "")
+    if source.is_file():
+        _start_background_processing(upload_id, database)
 
 
 def _media_response(path: Path) -> FileResponse:
@@ -219,20 +349,54 @@ def list_uploads(request: Request, key: BrowserKey, token: PrivateSession):
     for directory in MEDIA_ROOT.iterdir():
         if not directory.is_dir() or not UPLOAD_ID.fullmatch(directory.name):
             continue
-        try:
-            manifest = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        with _upload_lock(directory.name):
+            manifest = _read_manifest_raw(directory / "meta.json")
+        if manifest is None:
             continue
         if manifest.get("owner_key") == owner_key:
+            _ensure_processing_running(directory.name, directory, manifest, request.app.state.database)
             items.append(_public_manifest(manifest))
     items.sort(key=lambda item: item.get("created_at", ""), reverse=True)
     return JSONResponse({"items": items}, headers={"Cache-Control": "no-store"})
 
 
+def _finalize_direct_upload(
+    request: Request,
+    upload_dir: Path,
+    upload_id: str,
+    title: str,
+    owner_key: str,
+    user_id: int | None,
+    source_name: str,
+    original_filename: str,
+    size: int,
+    en: UploadFile | None,
+    ru: UploadFile | None,
+) -> None:
+    manual_tracks = _save_manual_tracks(upload_dir, upload_id, en, ru)
+    manifest = {
+        "id": upload_id, "title": title, "owner_key": owner_key,
+        "database_id": None, "source_name": source_name, "created_at": datetime.now().isoformat(),
+        "status": "processing", "processing_stage": "queued", "processing_progress": 0,
+        "url": None, "hls": None, "audio": [],
+        "subtitles": manual_tracks, "warnings": [], "wordSourceId": str(uuid4()),
+        "uploaded_bytes": size, "total_bytes": size, "original_filename": original_filename,
+    }
+    database = request.app.state.database
+    if database is not None and user_id is not None:
+        with database.connection() as connection:
+            row = connection.execute("""
+                INSERT INTO videos (owner_id, source_key, title, video_type, processing_status)
+                VALUES (%s, %s, %s, 'upload', 'processing')
+                RETURNING id
+            """, (user_id, upload_id, title)).fetchone()
+        manifest["database_id"] = row["id"]
+    _write_manifest(upload_dir, manifest)
+
+
 @router.post("", status_code=202, dependencies=[Depends(same_origin)])
 async def create_upload(
     request: Request,
-    tasks: BackgroundTasks,
     key: BrowserKey,
     token: PrivateSession,
     file: UploadFile = File(...),
@@ -246,7 +410,7 @@ async def create_upload(
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in VIDEO_EXTENSIONS:
         raise HTTPException(415, "Поддерживаются MP4, MOV, MKV, WebM, M4V и AVI.")
-    owner_key, user_id = _owner(request, key, token)
+    owner_key, user_id = await run_in_threadpool(_owner, request, key, token)
     upload_id = uuid4().hex
     MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
     upload_dir = MEDIA_ROOT / upload_id
@@ -256,30 +420,59 @@ async def create_upload(
         size = await _save_upload(file, upload_dir / source_name, MAX_UPLOAD_BYTES)
         if size == 0:
             raise HTTPException(400, "Выбран пустой видеофайл.")
-        manual_tracks = _save_manual_tracks(upload_dir, upload_id, en, ru)
+        await run_in_threadpool(
+            _finalize_direct_upload,
+            request, upload_dir, upload_id, title, owner_key, user_id,
+            source_name, Path(file.filename or source_name).name, size, en, ru,
+        )
+    except Exception:
+        shutil.rmtree(upload_dir, ignore_errors=True)
+        raise
+    _start_background_processing(upload_id, request.app.state.database)
+    return JSONResponse({"id": upload_id, "status": "processing"}, status_code=202, headers={"Cache-Control": "no-store"})
 
+
+def _create_resumable_session(
+    request: Request,
+    key: UUID,
+    token: bytes,
+    title: str,
+    filename: str,
+    suffix: str,
+    size: int,
+    en: UploadFile | None,
+    ru: UploadFile | None,
+) -> str:
+    owner_key, user_id = _owner(request, key, token)
+    upload_id = uuid4().hex
+    MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
+    upload_dir = MEDIA_ROOT / upload_id
+    upload_dir.mkdir()
+    try:
+        tracks = _save_manual_tracks(upload_dir, upload_id, en, ru)
+        source_name = "source" + suffix
+        (upload_dir / source_name).touch()
         manifest = {
             "id": upload_id, "title": title, "owner_key": owner_key,
             "database_id": None, "source_name": source_name, "created_at": datetime.now().isoformat(),
-            "status": "processing", "url": None, "hls": None, "audio": [],
-            "subtitles": manual_tracks, "warnings": [], "wordSourceId": str(uuid4()),
-            "uploaded_bytes": size, "total_bytes": size, "original_filename": Path(file.filename or source_name).name,
+            "status": "uploading", "processing_stage": None, "processing_progress": 0,
+            "url": None, "hls": None, "audio": [],
+            "subtitles": tracks, "warnings": [], "wordSourceId": str(uuid4()),
+            "uploaded_bytes": 0, "total_bytes": size, "original_filename": Path(filename).name,
         }
         database = request.app.state.database
         if database is not None and user_id is not None:
             with database.connection() as connection:
                 row = connection.execute("""
                     INSERT INTO videos (owner_id, source_key, title, video_type, processing_status)
-                    VALUES (%s, %s, %s, 'upload', 'processing')
-                    RETURNING id
+                    VALUES (%s, %s, %s, 'upload', 'uploading') RETURNING id
                 """, (user_id, upload_id, title)).fetchone()
             manifest["database_id"] = row["id"]
         _write_manifest(upload_dir, manifest)
     except Exception:
         shutil.rmtree(upload_dir, ignore_errors=True)
         raise
-    tasks.add_task(_process_in_background, upload_id, request.app.state.database)
-    return JSONResponse({"id": upload_id, "status": "processing"}, status_code=202, headers={"Cache-Control": "no-store"})
+    return upload_id
 
 
 @router.post("/start", status_code=201, dependencies=[Depends(same_origin)])
@@ -302,48 +495,123 @@ async def start_resumable_upload(
     if size > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "Размер видео превышает лимит сервера.")
 
+    upload_id = await run_in_threadpool(
+        _create_resumable_session, request, key, token, title, filename, suffix, size, en, ru
+    )
+    return JSONResponse({"id": upload_id, "status": "uploading", "uploaded_bytes": 0, "total_bytes": size},
+                        status_code=201, headers={"Cache-Control": "no-store"})
+
+
+def _create_youtube_upload_sync(
+    request: Request,
+    key: UUID,
+    token: bytes,
+    video_id: str,
+    title: str,
+    en: UploadFile | None,
+    ru: UploadFile | None,
+) -> dict:
     owner_key, user_id = _owner(request, key, token)
     upload_id = uuid4().hex
     MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
     upload_dir = MEDIA_ROOT / upload_id
     upload_dir.mkdir()
     try:
-        tracks = _save_manual_tracks(upload_dir, upload_id, en, ru)
-        source_name = "source" + suffix
-        (upload_dir / source_name).touch()
+        manual_tracks = _save_manual_tracks(upload_dir, upload_id, en, ru)
+        result = import_youtube_video(upload_dir, upload_id, video_id, requested_title=title, manual_tracks=manual_tracks)
         manifest = {
-            "id": upload_id, "title": title, "owner_key": owner_key,
-            "database_id": None, "source_name": source_name, "created_at": datetime.now().isoformat(),
-            "status": "uploading", "url": None, "hls": None, "audio": [],
-            "subtitles": tracks, "warnings": [], "wordSourceId": str(uuid4()),
-            "uploaded_bytes": 0, "total_bytes": size, "original_filename": Path(filename).name,
+            "id": upload_id,
+            "owner_key": owner_key,
+            "database_id": None,
+            "source_name": "",
+            "created_at": datetime.now().isoformat(),
+            "wordSourceId": str(uuid4()),
+            **result,
         }
         database = request.app.state.database
         if database is not None and user_id is not None:
+            duration_ms = round(float(manifest["duration"]) * 1000) if manifest.get("duration") else None
             with database.connection() as connection:
                 row = connection.execute("""
-                    INSERT INTO videos (owner_id, source_key, title, video_type, processing_status)
-                    VALUES (%s, %s, %s, 'upload', 'uploading') RETURNING id
-                """, (user_id, upload_id, title)).fetchone()
+                    INSERT INTO videos (owner_id, source_key, title, video_type, duration_ms, file_url, processing_status)
+                    VALUES (%s, %s, %s, 'upload', %s, %s, 'ready') RETURNING id
+                """, (user_id, upload_id, manifest["title"], duration_ms, manifest["url"])).fetchone()
             manifest["database_id"] = row["id"]
         _write_manifest(upload_dir, manifest)
+    except MediaProcessingError as error:
+        shutil.rmtree(upload_dir, ignore_errors=True)
+        raise HTTPException(422, str(error)) from error
     except Exception:
         shutil.rmtree(upload_dir, ignore_errors=True)
         raise
-    return JSONResponse({"id": upload_id, "status": "uploading", "uploaded_bytes": 0, "total_bytes": size},
-                        status_code=201, headers={"Cache-Control": "no-store"})
+    return _public_manifest(manifest)
+
+
+@router.post("/youtube", status_code=201, dependencies=[Depends(same_origin)])
+async def create_youtube_upload(
+    request: Request,
+    key: BrowserKey,
+    token: PrivateSession,
+    url: Annotated[str, Form(min_length=1, max_length=2048)],
+    title: Annotated[str, Form(max_length=255)] = "",
+    en: UploadFile | None = File(None),
+    ru: UploadFile | None = File(None),
+):
+    video_id = extract_youtube_id(url)
+    if not video_id:
+        raise HTTPException(422, "Введите корректную ссылку на видео YouTube.")
+    if "\x00" in title:
+        raise HTTPException(422, "Некорректное название видео.")
+    manifest = await run_in_threadpool(_create_youtube_upload_sync, request, key, token, video_id, title.strip(), en, ru)
+    return JSONResponse(manifest, status_code=201, headers={"Cache-Control": "no-store"})
+
+
+def _write_upload_chunk(
+    request: Request,
+    upload_id: str,
+    owner_key: str,
+    offset: int,
+    total: int,
+    data: bytearray,
+) -> dict:
+    directory = MEDIA_ROOT / upload_id
+    with _upload_lock(upload_id):
+        manifest = _read_manifest_raw(directory / "meta.json")
+        if manifest is None or manifest.get("owner_key") != owner_key:
+            raise HTTPException(404, "Video not found")
+        if manifest.get("status") != "uploading":
+            raise HTTPException(409, "Загрузка уже завершена или отменена.")
+        source = directory / manifest["source_name"]
+        current = source.stat().st_size if source.is_file() else 0
+        if current != offset:
+            raise HTTPException(409, f"Загрузка продолжается с позиции {current}.")
+        with source.open("ab") as output:
+            output.write(data)
+        manifest["uploaded_bytes"] = current + len(data)
+        if manifest["uploaded_bytes"] == total:
+            manifest["status"] = "processing"
+            manifest["processing_stage"] = "queued"
+            manifest["processing_progress"] = 0
+            _set_database_status(request.app.state.database, manifest, "processing")
+        _write_manifest_unlocked(directory, manifest)
+        return {
+            "status": manifest["status"],
+            "uploaded_bytes": manifest["uploaded_bytes"],
+            "total_bytes": total,
+            "processing_stage": manifest.get("processing_stage"),
+            "processing_progress": manifest.get("processing_progress", 0),
+        }
 
 
 @router.put("/{upload_id}/source", dependencies=[Depends(same_origin)])
 async def append_upload_chunk(
     upload_id: str,
     request: Request,
-    tasks: BackgroundTasks,
     key: BrowserKey,
     token: PrivateSession,
 ):
-    owner_key, _ = _owner(request, key, token)
-    directory, manifest = _owned_manifest(upload_id, owner_key)
+    owner_key, _ = await run_in_threadpool(_owner, request, key, token)
+    _, manifest = await run_in_threadpool(_owned_manifest, upload_id, owner_key)
     if manifest.get("status") != "uploading":
         raise HTTPException(409, "Загрузка уже завершена или отменена.")
     try:
@@ -362,23 +630,11 @@ async def append_upload_chunk(
             raise HTTPException(413, "Часть файла превышает допустимый размер.")
     if not data:
         raise HTTPException(400, "Получена пустая часть файла.")
-    source = directory / manifest["source_name"]
-    with _CHUNK_LOCK:
-        current = source.stat().st_size
-        if current != offset:
-            raise HTTPException(409, f"Загрузка продолжается с позиции {current}.")
-        with source.open("ab") as output:
-            output.write(data)
-        manifest["uploaded_bytes"] = current + len(data)
-        if manifest["uploaded_bytes"] == total:
-            manifest["status"] = "processing"
-            _set_database_status(request.app.state.database, manifest, "processing")
-        _write_manifest(directory, manifest)
 
-    if manifest["status"] == "processing":
-        tasks.add_task(_process_in_background, upload_id, request.app.state.database)
-    return JSONResponse({"status": manifest["status"], "uploaded_bytes": manifest["uploaded_bytes"],
-                         "total_bytes": total}, status_code=202, headers={"Cache-Control": "no-store"})
+    result = await run_in_threadpool(_write_upload_chunk, request, upload_id, owner_key, offset, total, data)
+    if result["status"] == "processing":
+        _start_background_processing(upload_id, request.app.state.database)
+    return JSONResponse(result, status_code=202, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/{upload_id}")
@@ -386,21 +642,25 @@ def upload_status(upload_id: str, request: Request, key: BrowserKey, token: Priv
     owner_key, _ = _owner(request, key, token)
     directory, manifest = _owned_manifest(upload_id, owner_key)
     if manifest.get("status") == "uploading":
-        manifest["uploaded_bytes"] = (directory / manifest["source_name"]).stat().st_size
+        source = directory / manifest["source_name"]
+        manifest["uploaded_bytes"] = source.stat().st_size if source.is_file() else 0
+    elif manifest.get("status") == "processing":
+        _ensure_processing_running(upload_id, directory, manifest, request.app.state.database)
     return JSONResponse(_public_manifest(manifest), headers={"Cache-Control": "no-store"})
 
 
 @router.post("/{upload_id}/retry", status_code=202, dependencies=[Depends(same_origin)])
-def retry_processing(upload_id: str, request: Request, tasks: BackgroundTasks, key: BrowserKey, token: PrivateSession):
+def retry_processing(upload_id: str, request: Request, key: BrowserKey, token: PrivateSession):
     owner_key, _ = _owner(request, key, token)
     directory, manifest = _owned_manifest(upload_id, owner_key)
     if manifest.get("status") != "failed" or not (directory / manifest.get("source_name", "")).is_file():
         raise HTTPException(409, "Эту загрузку сейчас нельзя повторно обработать.")
-    manifest.update(status="processing", error=None)
+    manifest.update(status="processing", error=None, processing_stage="queued", processing_progress=0)
     _write_manifest(directory, manifest)
     _set_database_status(request.app.state.database, manifest, "processing")
-    tasks.add_task(_process_in_background, upload_id, request.app.state.database)
-    return JSONResponse({"status": "processing"}, status_code=202, headers={"Cache-Control": "no-store"})
+    _start_background_processing(upload_id, request.app.state.database)
+    return JSONResponse({"status": "processing", "processing_stage": "queued", "processing_progress": 0},
+                        status_code=202, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/{upload_id}/publish", dependencies=[Depends(same_origin)])
@@ -479,12 +739,14 @@ def delete_upload(upload_id: str, request: Request, key: BrowserKey, token: Priv
     owner_key, user_id = _owner(request, key, token)
     directory, manifest = _owned_manifest(upload_id, owner_key)
     if manifest.get("status") == "processing":
-        raise HTTPException(409, "Видео сейчас обрабатывается. Дождитесь завершения и попробуйте снова.")
+        _cancel_background_processing(upload_id)
     database = request.app.state.database
     if database is not None and user_id is not None and manifest.get("database_id") is not None:
         with database.connection() as connection:
             connection.execute("DELETE FROM videos WHERE id = %s AND owner_id = %s",
                                (manifest["database_id"], user_id))
-    shutil.rmtree(directory)
+    shutil.rmtree(directory, ignore_errors=True)
+    with _LOCKS_GUARD:
+        _UPLOAD_LOCKS.pop(upload_id, None)
     return JSONResponse({"removed": True}, headers={"Cache-Control": "no-store"})
 

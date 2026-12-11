@@ -59,6 +59,10 @@ export async function createUploadSession({title, source, en, ru}) {
 
 function delay(ms, signal) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("Upload paused", "AbortError"));
+      return;
+    }
     const onAbort = () => {
       clearTimeout(timer);
       reject(new DOMException("Upload paused", "AbortError"));
@@ -71,31 +75,114 @@ function delay(ms, signal) {
   });
 }
 
+function sendChunk(path, blob, {offset, total, signal, onChunkProgress}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("Upload paused", "AbortError"));
+      return;
+    }
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", path);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader("Authorization", "Bearer " + getBrowserId());
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.setRequestHeader("Upload-Offset", String(offset));
+    xhr.setRequestHeader("Upload-Length", String(total));
+
+    const cleanup = () => signal?.removeEventListener("abort", onAbort);
+    const onAbort = () => {
+      cleanup();
+      xhr.abort();
+      reject(new DOMException("Upload paused", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, {once: true});
+
+    xhr.upload.onprogress = event => {
+      if (event.lengthComputable) onChunkProgress?.(event.loaded);
+    };
+    xhr.onerror = () => {
+      cleanup();
+      reject(new Error("Потеряно соединение с сервером при отправке видео."));
+    };
+    xhr.onabort = () => {
+      cleanup();
+      reject(new DOMException("Upload paused", "AbortError"));
+    };
+    xhr.onload = () => {
+      cleanup();
+      let body = null;
+      try { body = JSON.parse(xhr.responseText); } catch {}
+      if (xhr.status < 200 || xhr.status >= 300) {
+        reject(new Error(body?.detail || body?.error || "Не удалось отправить видео на сервер."));
+        return;
+      }
+      resolve(body);
+    };
+    xhr.send(blob);
+  });
+}
+
 export async function resumeUpload(id, source, onProgress, signal) {
   let media = await request("/api/uploads/" + encodeURIComponent(id), {signal});
   if (media.status === "failed") {
     await checkedFetch("/api/uploads/" + encodeURIComponent(id) + "/retry", {method: "POST", signal});
-    media = {...media, status: "processing"};
+    media = {...media, status: "processing", processing_progress: 0, processing_stage: "queued"};
   }
   let offset = media.uploaded_bytes || 0;
   const total = media.total_bytes || source?.size || 0;
-  onProgress?.({uploadedBytes: offset, totalBytes: total, phase: media.status});
+  onProgress?.({
+    uploadedBytes: offset,
+    totalBytes: total,
+    phase: media.status,
+    processingProgress: media.processing_progress ?? 0,
+    processingStage: media.processing_stage || null
+  });
   while (media.status === "uploading" && offset < total) {
     if (!source || source.size !== total) throw new Error("Выберите исходный видеофайл того же размера, чтобы продолжить загрузку.");
     const end = Math.min(offset + 8 * 1024 * 1024, total);
-    const response = await checkedFetch("/api/uploads/" + encodeURIComponent(id) + "/source", {
-      method: "PUT", body: source.slice(offset, end), signal,
-      headers: {"Content-Type": "application/octet-stream", "Upload-Offset": String(offset), "Upload-Length": String(total)}
+    const result = await sendChunk("/api/uploads/" + encodeURIComponent(id) + "/source", source.slice(offset, end), {
+      offset,
+      total,
+      signal,
+      onChunkProgress: loaded => {
+        onProgress?.({
+          uploadedBytes: Math.min(total, offset + loaded),
+          totalBytes: total,
+          phase: "uploading",
+          processingProgress: 0,
+          processingStage: null
+        });
+      }
     });
-    const result = await response.json();
     offset = result.uploaded_bytes;
     media = {...media, ...result};
-    onProgress?.({uploadedBytes: offset, totalBytes: total, phase: result.status});
+    onProgress?.({
+      uploadedBytes: offset,
+      totalBytes: total,
+      phase: result.status,
+      processingProgress: result.processing_progress ?? 0,
+      processingStage: result.processing_stage || null
+    });
   }
+  let pollFailures = 0;
   while (media.status === "processing" || media.status === "uploading") {
     await delay(1200, signal);
-    media = await request("/api/uploads/" + encodeURIComponent(id), {signal});
-    onProgress?.({uploadedBytes: media.uploaded_bytes || total, totalBytes: total, phase: media.status});
+    try {
+      media = await request("/api/uploads/" + encodeURIComponent(id), {signal});
+      pollFailures = 0;
+    } catch (error) {
+      if (error.name === "AbortError") throw error;
+      pollFailures += 1;
+      if (pollFailures >= 5) throw error;
+      continue;
+    }
+    onProgress?.({
+      uploadedBytes: media.uploaded_bytes || total,
+      totalBytes: total,
+      phase: media.status,
+      processingProgress: media.processing_progress ?? 0,
+      processingStage: media.processing_stage || null
+    });
   }
   if (media.status === "failed") throw new Error(media.error || "Не удалось обработать видео.");
   if (media.status !== "ready") throw new Error("Сервер вернул неизвестный статус загрузки.");
@@ -120,8 +207,40 @@ async function uploadToServer({title, source, en, ru}) {
   throw new Error("Обработка видео занимает слишком долго. Проверьте список загрузок позже.");
 }
 
+export function isYouTubeUrl(value) {
+  if (typeof value !== "string") return false;
+  try {
+    const parsed = new URL(value.trim());
+    const host = parsed.hostname.toLowerCase();
+    return [
+      "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
+      "youtu.be", "www.youtu.be", "youtube-nocookie.com", "www.youtube-nocookie.com"
+    ].includes(host);
+  } catch {
+    return false;
+  }
+}
+
+export async function createYouTubeUpload({title, url, en, ru}) {
+  const body = new FormData();
+  body.append("url", url.trim());
+  body.append("title", (title || "").trim());
+  if (en) body.append("en", en, en.name);
+  if (ru) body.append("ru", ru, ru.name);
+  const media = await request("/api/uploads/youtube", {method: "POST", body});
+  return {
+    ...media,
+    url: media.url,
+    hls: null,
+    wordSourceId: media.wordSourceId || crypto.randomUUID()
+  };
+}
+
 export async function createUpload({title, source, en, ru}) {
   if (typeof source === "string") {
+    if (isYouTubeUrl(source)) {
+      return createYouTubeUpload({title, url: source, en, ru});
+    }
     const entries = await Promise.all([["en", en], ["ru", ru]].map(async ([lang, file]) => {
       const blob = await subtitleBlob(file);
       return blob ? {
@@ -130,6 +249,7 @@ export async function createUpload({title, source, en, ru}) {
       } : null;
     }));
     return {
+      id: crypto.randomUUID(),
       title, url: source, hls: null, audio: [], subtitles: entries.filter(Boolean), warnings: [],
       wordSourceId: crypto.randomUUID()
     };
@@ -144,7 +264,7 @@ export async function createUpload({title, source, en, ru}) {
 
 export async function listUploads() {
   const result = await request("/api/uploads");
-  return result.items.filter(item => item.status === "ready").map(item => ({...item, url: item.hls}));
+  return result.items.filter(item => item.status === "ready").map(item => ({...item, url: item.hls || item.url}));
 }
 
 export async function listPendingUploads() {
