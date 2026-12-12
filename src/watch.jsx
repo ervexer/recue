@@ -1,10 +1,50 @@
 import React, {useEffect, useRef, useState} from "react";
 import Hls from "hls.js";
-import {formatTime} from "./media.js";
+import {analyzePhrase, formatTime} from "./media.js";
 
 const wordPattern = /[\p{L}\p{N}]+(?:[’'-][\p{L}\p{N}]+)*/u;
 const wordSeparator = new RegExp("(" + wordPattern.source + ")", "u");
 const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+
+let entityDecoder = null;
+function decodeHtmlEntities(raw) {
+  if (!raw || !raw.includes("&")) return raw;
+  entityDecoder ??= document.createElement("textarea");
+  let value = raw;
+  for (let pass = 0; pass < 2; pass += 1) {
+    entityDecoder.innerHTML = value;
+    const decoded = entityDecoder.value;
+    if (decoded === value) break;
+    value = decoded;
+  }
+  return value;
+}
+
+function cleanCueText(cueOrText) {
+  if (!cueOrText) return "";
+  let raw = "";
+  if (typeof cueOrText === "string") {
+    raw = cueOrText;
+  } else if (typeof cueOrText.getCueAsHTML === "function") {
+    raw = cueOrText.getCueAsHTML().textContent || "";
+  } else if (typeof cueOrText.text === "string") {
+    raw = cueOrText.text;
+  }
+  if (!raw) return "";
+  // Decode entities first, strip WebVTT/HTML/ASS formatting tags, then decode any remaining entities.
+  let cleaned = decodeHtmlEntities(raw)
+    .replace(/\{\\[^}]*\}/g, "")
+    .replace(/<\/?(?:i|b|u|s|em|strong|font|span|c|v|ruby|rt|lang|br)\b[^>]*>/gi, match => (/^<br\b/i.test(match) ? "\n" : ""))
+    .replace(/<\d{2}:\d{2}:\d{2}(?:\.\d{3})?>/g, "");
+  cleaned = decodeHtmlEntities(cleaned)
+    .replace(/\u00a0/g, " ")
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map(line => line.replace(/[ \t]+/g, " ").trim())
+    .filter(Boolean)
+    .join("\n");
+  return cleaned;
+}
 
 let youtubeApiPromise = null;
 function loadYouTubeApi() {
@@ -47,7 +87,7 @@ function parseVtt(content) {
     const startTime = parseVttTimestamp(startRaw);
     const endTime = parseVttTimestamp(endRaw.trim().split(/\s+/)[0]);
     if (!Number.isFinite(startTime) || !Number.isFinite(endTime)) continue;
-    const text = lines.slice(timingIndex + 1).join("\n").replace(/<[^>]+>/g, "").trim();
+    const text = cleanCueText(lines.slice(timingIndex + 1).join("\n"));
     if (text) cues.push({startTime, endTime, text});
   }
   return cues;
@@ -62,43 +102,43 @@ function findCueAt(cues, time) {
 }
 
 function IconPlay() {
-  return <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>;
+  return <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>;
 }
 
 function IconPause() {
-  return <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>;
+  return <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>;
 }
 
 function IconVolume({muted, volume}) {
   if (muted || volume === 0) {
-    return <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+    return <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
       <path fill="currentColor" d="M16.5 12A4.5 4.5 0 0 0 14 7.97v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51A8.8 8.8 0 0 0 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06a8.99 8.99 0 0 0 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z"/>
     </svg>;
   }
-  return <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+  return <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
     <path fill="currentColor" d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/>
   </svg>;
 }
 
 function IconCaptions() {
-  return <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true">
+  return <svg viewBox="0 0 24 24" width="23" height="23" aria-hidden="true">
     <path fill="currentColor" d="M19 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2zm-8 7H9.5v-.5h-2v3h2V13H11v1a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1zm7 0h-1.5v-.5h-2v3h2V13H18v1a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1z"/>
   </svg>;
 }
 
 function IconSettings() {
-  return <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+  return <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
     <path fill="currentColor" d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.03 7.03 0 0 0-1.63-.94l-.36-2.54a.5.5 0 0 0-.49-.42h-3.84a.5.5 0 0 0-.49.42l-.36 2.54c-.58.23-1.13.55-1.63.94l-2.39-.96a.5.5 0 0 0-.6.22L2.71 8.84a.5.5 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32a.5.5 0 0 0 .6.22l2.39-.96c.5.39 1.05.71 1.63.94l.36 2.54a.5.5 0 0 0 .49.42h3.84a.5.5 0 0 0 .49-.42l.36-2.54c.58-.23 1.13-.55 1.63-.94l2.39.96a.5.5 0 0 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/>
   </svg>;
 }
 
 function IconExpand({active}) {
   if (active) {
-    return <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+    return <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
       <path fill="currentColor" d="M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z"/>
     </svg>;
   }
-  return <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+  return <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
     <path fill="currentColor" d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/>
   </svg>;
 }
@@ -114,7 +154,7 @@ function IconStar({filled}) {
   </svg>;
 }
 
-export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSelectCollection, onSave, onMoveWord, onRemove}) {
+export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSelectCollection, onSave, onMoveWord, onRemove, onBack}) {
   const {film, details, media, back, label} = route;
   const source = media || film;
   const sourceId = source.wordSourceId || "title:" + source.title.toLowerCase();
@@ -143,6 +183,8 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
   const [nativeAudioSupported, setNativeAudioSupported] = useState(false);
 
   const [activeWord, setActiveWord] = useState(null);
+  const [aiState, setAiState] = useState({loading: false, data: null, error: ""});
+  const [aiRetryKey, setAiRetryKey] = useState(0);
   const [showRussian, setShowRussian] = useState(true);
   const [captionSize, setCaptionSize] = useState(100);
   const [captionBackground, setCaptionBackground] = useState("dark");
@@ -170,7 +212,7 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
   const savedActiveNote = activeWord
     ? notes.find(note => note.word.toLowerCase() === activeWord.word.toLowerCase() && Math.abs(note.time - activeWord.time) < 0.5)
     : null;
-  const text = cue ? (typeof cue.text === "string" ? cue.text : cue.getCueAsHTML?.().textContent || "") : "";
+  const text = cleanCueText(cue);
   const metadata = [details?.genre, details?.years || details?.year, details?.seasons && details.seasons + " seasons"];
   const currentSubtitle = subtitles.find(track => track.id === mainId);
   const currentTranslation = subtitles.find(track => track.id === translationId);
@@ -332,7 +374,7 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
             } catch {}
             try {
               const savedPos = Number(localStorage.getItem(progressKey));
-              if (Number.isFinite(savedPos) && savedPos > 5 && dur > 15 && savedPos < dur - 10) {
+              if (Number.isFinite(savedPos) && savedPos > 1 && (!dur || savedPos < dur - 5)) {
                 setResumePoint(savedPos);
               }
             } catch {}
@@ -384,6 +426,10 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
     return () => {
       cancelled = true;
       if (pollTimer) clearInterval(pollTimer);
+      try {
+        const t = ytPlayer.current?.getCurrentTime?.();
+        if (Number.isFinite(t) && t > 1) localStorage.setItem(progressKey, String(t));
+      } catch {}
       try { ytPlayer.current?.destroy?.(); } catch {}
       ytPlayer.current = null;
     };
@@ -439,7 +485,8 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
       } catch {}
       try {
         const savedPos = Number(localStorage.getItem(progressKey));
-        if (Number.isFinite(savedPos) && savedPos > 5 && Number.isFinite(video.duration) && savedPos < video.duration - 10)
+        const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : (media?.duration || 0);
+        if (Number.isFinite(savedPos) && savedPos > 1 && (!dur || savedPos < dur - 5))
           setResumePoint(savedPos);
         else setResumePoint(null);
       } catch { setResumePoint(null); }
@@ -523,7 +570,7 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
       return;
     }
     const updateMain = () => setCue(activeTrack.activeCues?.[0] || null);
-    const updateTrans = () => setTranslationCueText(transTrack?.activeCues?.[0]?.getCueAsHTML?.().textContent || "");
+    const updateTrans = () => setTranslationCueText(cleanCueText(transTrack?.activeCues?.[0]));
     activeTrack.addEventListener("cuechange", updateMain);
     transTrack?.addEventListener("cuechange", updateTrans);
     updateMain();
@@ -553,17 +600,40 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
     return () => clearTimeout(hideTimer.current);
   }, [playing, openMenu, activeWord]);
 
-  // Close menus on Escape
+  // Keyboard shortcuts: Space (play/pause), Left/Right arrows (-/+10s), Escape (close menus)
   useEffect(() => {
     const onKey = event => {
       if (event.key === "Escape") {
         if (openMenu) setOpenMenu(null);
         else if (activeWord) setActiveWord(null);
+        return;
+      }
+      if (!media || failed || event.ctrlKey || event.metaKey || event.altKey) return;
+      const target = event.target;
+      if (target instanceof HTMLElement) {
+        const tag = target.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable) return;
+      }
+      if (event.code === "Space" || event.key === " ") {
+        if (target instanceof HTMLElement && target.closest("a, summary")) return;
+        event.preventDefault();
+        togglePlay();
+        revealControls();
+      } else if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        const now = isYouTube ? (ytPlayer.current?.getCurrentTime?.() ?? currentTime) : (player.current?.currentTime ?? currentTime);
+        seekTo(now - 10);
+        revealControls();
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        const now = isYouTube ? (ytPlayer.current?.getCurrentTime?.() ?? currentTime) : (player.current?.currentTime ?? currentTime);
+        seekTo(now + 10);
+        revealControls();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [openMenu, activeWord]);
+  }, [openMenu, activeWord, media, failed, playing, isYouTube, currentTime, duration]);
 
   function playMedia() {
     if (isYouTube) ytPlayer.current?.playVideo?.();
@@ -678,11 +748,35 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
     const time = cue?.startTime ?? currentTime;
     const translation = isYouTube
       ? translationCueText
-      : (trackRefs.current[translationId]?.track.activeCues?.[0]?.getCueAsHTML?.().textContent ?? translationCueText);
+      : (cleanCueText(trackRefs.current[translationId]?.track.activeCues?.[0]) || translationCueText);
     setOpenMenu(null);
+    setAiRetryKey(0);
     setActiveWord({word: trimmed, time, context: text, translation});
     if (pauseOnWordClick) pauseMedia();
   }
+
+  // Fetch AI contextual translation & explanation when a word is inspected
+  useEffect(() => {
+    if (!activeWord?.word) {
+      setAiState({loading: false, data: null, error: ""});
+      return;
+    }
+    const controller = new AbortController();
+    setAiState({loading: true, data: null, error: ""});
+    analyzePhrase({
+      word: activeWord.word,
+      context: activeWord.context || activeWord.word,
+      targetLanguage: "ru",
+      force: aiRetryKey > 0,
+      signal: controller.signal
+    }).then(data => {
+      if (!controller.signal.aborted) setAiState({loading: false, data, error: ""});
+    }).catch(error => {
+      if (error.name === "AbortError" || controller.signal.aborted) return;
+      setAiState({loading: false, data: null, error: error.message || "Не удалось разобрать слово."});
+    });
+    return () => controller.abort();
+  }, [activeWord?.word, activeWord?.context, aiRetryKey]);
 
   function toggleStarActiveWord() {
     if (!activeWord) return;
@@ -695,7 +789,8 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
       word: activeWord.word,
       time: activeWord.time,
       context: activeWord.context,
-      translation: activeWord.translation
+      translation: activeWord.translation || aiState.data?.context_translation || "",
+      translationTerm: activeWord.translationTerm || aiState.data?.translation || ""
     });
   }
 
@@ -715,7 +810,12 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
   const showControlsBar = Boolean(media) && !failed && (controlsVisible || !playing || Boolean(openMenu));
 
   return <main id="watch-page" aria-labelledby="watch-title">
-    <div className="watch-breadcrumb"><a id="watch-back" href={back}>{label}</a><span id="watch-crumb">{film.title}</span></div>
+    <div className="watch-breadcrumb"><a id="watch-back" href={back} onClick={event => {
+      if (onBack) {
+        event.preventDefault();
+        onBack(back);
+      }
+    }}>{label}</a><span id="watch-crumb">{film.title}</span></div>
     <div className="watch-layout">
       <section aria-labelledby="watch-title">
         <div className="watch-heading">
@@ -785,11 +885,33 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
               </button>
               <button type="button" className="watch-word-close" aria-label="Close word details" onClick={() => setActiveWord(null)}>×</button>
             </div>
+            <div className="watch-ai-box" lang="ru">
+              {aiState.loading && <p className="watch-ai-status">Анализирую контекст…</p>}
+              {aiState.error && <div className="watch-ai-error">
+                <p role="alert">{aiState.error}</p>
+                <button type="button" onClick={() => setAiRetryKey(value => value + 1)}>Повторить</button>
+              </div>}
+              {aiState.data && <>
+                {aiState.data.translation && <p className="watch-ai-translation">{aiState.data.translation}</p>}
+                {(aiState.data.base_form || aiState.data.part_of_speech) && <div className="watch-ai-meta">
+                  {aiState.data.base_form && <span>{aiState.data.base_form}</span>}
+                  {aiState.data.part_of_speech && <span>{aiState.data.part_of_speech}</span>}
+                </div>}
+                {aiState.data.explanation && <>
+                  <p className="watch-word-label">Context explanation</p>
+                  <p className="watch-ai-text">{aiState.data.explanation}</p>
+                </>}
+                {aiState.data.example && <>
+                  <p className="watch-word-label">Example</p>
+                  <p className="watch-ai-example">{aiState.data.example}</p>
+                </>}
+              </>}
+            </div>
             <p className="watch-word-label">Context</p>
             <p className="watch-word-context">{activeWord.context}</p>
-            {activeWord.translation && showRussian && <>
-              <p className="watch-word-label">Translation subtitle</p>
-              <p className="watch-word-context" lang="ru">{activeWord.translation}</p>
+            {(activeWord.translation || aiState.data?.context_translation) && showRussian && <>
+              <p className="watch-word-label">Translation</p>
+              <p className="watch-word-context" lang="ru">{activeWord.translation || aiState.data?.context_translation}</p>
             </>}
             {savedActiveNote && onMoveWord && <label className="watch-word-collection">
               <span className="watch-word-label">Collection</span>
@@ -923,11 +1045,17 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
             />
             <div className="watch-controls-row">
               <div className="watch-controls-left">
-                <button type="button" className="watch-ctrl-btn" aria-label={playing ? "Pause" : "Play"} onClick={togglePlay}>
+                <button type="button" className="watch-ctrl-btn" aria-label={playing ? "Pause" : "Play"} onClick={event => {
+                  event.currentTarget.blur();
+                  togglePlay();
+                }}>
                   {playing ? <IconPause/> : <IconPlay/>}
                 </button>
                 <div className="watch-volume-group">
-                  <button type="button" className="watch-ctrl-btn" aria-label={muted ? "Unmute" : "Mute"} onClick={toggleMute}>
+                  <button type="button" className="watch-ctrl-btn" aria-label={muted ? "Unmute" : "Mute"} onClick={event => {
+                    event.currentTarget.blur();
+                    toggleMute();
+                  }}>
                     <IconVolume muted={muted} volume={volume}/>
                   </button>
                   <input
@@ -950,7 +1078,10 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
                   aria-pressed={Boolean(mainId)}
                   aria-label="Toggle subtitles (right-click for tracks)"
                   title="Subtitles (left-click: on/off, right-click: track settings)"
-                  onClick={toggleCaptions}
+                  onClick={event => {
+                    event.currentTarget.blur();
+                    toggleCaptions();
+                  }}
                   onContextMenu={event => {
                     event.preventDefault();
                     setOpenMenu(current => current === "cc" ? null : "cc");
@@ -964,7 +1095,8 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
                   aria-expanded={openMenu === "settings"}
                   aria-label="Video settings"
                   title="Settings"
-                  onClick={() => {
+                  onClick={event => {
+                    event.currentTarget.blur();
                     setSettingsTab("main");
                     setOpenMenu(current => current === "settings" ? null : "settings");
                   }}
@@ -976,7 +1108,10 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
                   className="watch-ctrl-btn"
                   aria-label={isFullscreen ? "Exit fullscreen" : "Fullscreen"}
                   title={isFullscreen ? "Exit fullscreen" : "Fullscreen"}
-                  onClick={toggleFullscreen}
+                  onClick={event => {
+                    event.currentTarget.blur();
+                    toggleFullscreen();
+                  }}
                 >
                   <IconExpand active={isFullscreen}/>
                 </button>
@@ -1009,7 +1144,7 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
         <div className="watch-notes">
           <p id="watch-empty" hidden={notes.length > 0}>Saved words from this video will appear here.</p>
           <ul id="watch-words">{notes.map(note => <li key={note.id}>
-            <button type="button" className="watch-note-word" aria-pressed={savedActiveNote?.id === note.id} onClick={() => setActiveWord(note)}>{note.word}</button>
+            <button type="button" className="watch-note-word" aria-pressed={savedActiveNote?.id === note.id} onClick={() => { setAiRetryKey(0); setActiveWord(note); }}>{note.word}</button>
             <button type="button" className="watch-note-time" aria-label={`Go to ${formatTime(note.time)}`} onClick={() => {
               seekTo(note.time);
               playMedia();

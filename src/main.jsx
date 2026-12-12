@@ -75,6 +75,7 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
   const [catalogSearch, setCatalogSearch] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [activeFolderId, setActiveFolderId] = useState(null);
+  const [sectionWatch, setSectionWatch] = useState({"#/catalog": null, "#/uploads": null});
   const content = useRef(null);
   const searchField = useRef(null);
   const searchButton = useRef(null);
@@ -106,6 +107,11 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
     return () => { active = false; };
   }, [canManage]);
   useEffect(() => { setDialog(null); }, [hash]);
+  useEffect(() => {
+    if (watch?.back && (watch.back === "#/catalog" || watch.back === "#/uploads")) {
+      setSectionWatch(current => current[watch.back] === hash ? current : {...current, [watch.back]: hash});
+    }
+  }, [hash, watch?.back]);
   useEffect(() => {
     const pageTitle = mode ? (mode === "register" ? "Create an account" : "Sign in")
       : profileOpen ? "Profile" : watch?.film.title || active[1];
@@ -249,6 +255,11 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
       () => removeFilm(film.image));
   }
 
+  function leaveWatch(section) {
+    setSectionWatch(current => ({...current, [section]: null}));
+    location.hash = section;
+  }
+
   function requestUpload(title) {
     setUploadRequest({title});
     location.hash = "#/uploads";
@@ -272,10 +283,19 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
   return <div className="workspace">
     <header className={mode ? "account-header" : undefined}>
       <a className="brand" href="#home"><img src={asset("white-flower-transparent.png")} alt=""/>RE:CUE</a>
-      <nav aria-label="Main navigation">{tabs.map(([route, label]) =>
-        <a key={route} href={route} aria-current={!mode && !profileOpen && active[0] === route ? "page" : undefined}>
+      <nav aria-label="Main navigation">{tabs.map(([route, label]) => {
+        const isCurrent = !mode && !profileOpen && active[0] === route;
+        const remembered = (route === "#/catalog" || route === "#/uploads") ? sectionWatch[route] : null;
+        const targetHref = !isCurrent && remembered ? remembered : route;
+        return <a key={route} href={targetHref} aria-current={isCurrent ? "page" : undefined} onClick={event => {
+          if (isCurrent && watch && watch.back === route) {
+            event.preventDefault();
+            leaveWatch(route);
+          }
+        }}>
           {label}{route === "#/uploads" && activeUploadCount > 0 ? ` (${activeUploadCount})` : ""}
-        </a>)}</nav>
+        </a>;
+      })}</nav>
       <div className="tools">
         <form className="header-search" role="search" onSubmit={findFilms} onKeyDown={event => {
           if (event.key === "Escape" && searchOpen) {
@@ -313,6 +333,7 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
         collections={collections} uploads={uploads}/>
         : watch ? <Watch key={hash} route={watch} collections={collections} saved={isSaved(watch.film)}
         onToggleFilm={() => toggleFilm(watch.film)} onAddVideo={requestUpload} onSelectCollection={setActiveCollection}
+        onBack={leaveWatch}
         onSave={(film, sourceId, word) => setCollections(state => saveWord(state, film, sourceId, word))}
         onMoveWord={(id, groupId) => setCollections(state => ({
           ...state,

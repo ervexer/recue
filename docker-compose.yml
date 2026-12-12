@@ -29,6 +29,14 @@ services:
       RECUE_MEDIA_DIR: /app/var/media
       RECUE_MAX_UPLOAD_BYTES: ${RECUE_MAX_UPLOAD_BYTES:-5368709120}
       RECUE_DEV_ADMIN: ${RECUE_DEV_ADMIN:-0}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      AI_PROVIDER: ${AI_PROVIDER:-}
+      AI_BASE_URL: ${AI_BASE_URL:-}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_MODEL: ${AI_MODEL:-}
+      AI_TEMPERATURE: ${AI_TEMPERATURE:-0.2}
+      AI_TIMEOUT_SECONDS: ${AI_TIMEOUT_SECONDS:-25}
     ports:
       - "127.0.0.1:8000:8000"
     volumes:

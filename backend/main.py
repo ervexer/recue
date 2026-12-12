@@ -12,6 +12,7 @@ from psycopg_pool import PoolTimeout
 from pydantic import BaseModel, StrictBool, ValidationError
 from starlette.concurrency import run_in_threadpool
 
+from .ai import router as ai_router
 from .auth import account_for, authenticated_profile, browser_id, private_session, router as auth_router, same_origin, valid_dev_session
 from .bookmarks import read_bookmarks, set_bookmark
 from .catalog import read_catalog, remove_catalog_film
@@ -71,6 +72,7 @@ app = FastAPI(
 app.include_router(auth_router)
 app.include_router(media_router)
 app.include_router(catalog_media_router)
+app.include_router(ai_router)
 
 
 def reply(body: dict, status: int = 200) -> JSONResponse:
