@@ -1,0 +1,88 @@
+.collection-practice {
+  width: min(100%, 42rem);
+  margin: clamp(.4rem, 3vh, 2.5rem) auto 3rem;
+  --lavender: #c0a3ee;
+}
+.collection-practice svg {
+  width: 1.05em; height: 1.05em; flex: none;
+  fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
+}
+.collection-practice-bar, .collection-practice-actions { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+.collection-practice-bar > span { margin-right: auto; font-size: max(18px, 1.1rem); color: var(--muted); }
+.collection-practice-bar strong { color: var(--ink); margin-left: .25em; font-variant-numeric: tabular-nums; }
+.collection-practice-bar button, .flashcard-reveal, .collection-practice-actions button, .flashcard-label {
+  display: inline-flex; gap: .45em; align-items: center; justify-content: center;
+}
+.collection-practice-bar button {
+  padding: .5rem .75rem; font-size: max(16px, 1rem); border: 1px solid var(--line);
+  background: var(--panel); border-radius: .4rem; min-height: 40px;
+}
+.collection-practice-bar button:hover { background: var(--hover); }
+.collection-practice progress {
+  display: block; width: 100%; height: .3rem; border: none; border-radius: 1rem;
+  margin: 1rem 0 1.65rem; overflow: hidden; appearance: none; background: var(--line);
+}
+.collection-practice progress::-webkit-progress-bar { background: var(--line); }
+.collection-practice progress::-webkit-progress-value { background: var(--lavender); transition: width .2s; }
+.collection-practice progress::-moz-progress-bar { background: var(--lavender); }
+.collection-flashcard {
+  position: relative; isolation: isolate; border-radius: 1.15rem; color: #211b2a;
+  margin-inline: .3rem; box-shadow: 0 1.4rem 2.3rem #0003;
+}
+.collection-flashcard::before, .collection-flashcard::after {
+  content: ""; position: absolute; z-index: -1; bottom: -.58rem; height: 80%; inset-inline: 2%;
+  background: #b49ad8; border-radius: inherit;
+}
+.collection-flashcard::after { bottom: -1.04rem; inset-inline: 4%; background: #746488; z-index: -2; }
+.collection-flashcard-face, .collection-practice-done {
+  position: relative; width: 100%; min-height: clamp(21rem, 48vh, 29rem);
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  border-radius: inherit; padding: 1.4rem 1.6rem; overflow: hidden; text-align: center;
+  background: radial-gradient(ellipse at top right, #ddcaf9, transparent 56%), #f7f4fa;
+  border: 1px solid #d6c8e7;
+}
+.collection-flashcard-face::before {
+  content: ""; position: absolute; z-index: 0; inset: -3.5rem -2.6rem auto auto;
+  width: 12rem; height: 12rem; background: url("../assets/white-flower-transparent.png") center / contain no-repeat;
+  opacity: .32; pointer-events: none; transform: rotate(-15deg);
+}
+.flashcard-label {
+  align-self: flex-start; text-transform: uppercase; letter-spacing: .09em;
+  color: #64478a; font-weight: 600; font-size: max(15px, .9rem);
+}
+.flashcard-label svg { width: 1.35em; height: 1.35em; }
+.flashcard-copy {
+  position: relative; flex: 1; width: min(100%, 33rem); display: flex; flex-direction: column;
+  align-items: center; justify-content: center; padding: 1.4rem 0; line-height: 1.22; overflow-wrap: anywhere;
+}
+.collection-flashcard-word { font-size: clamp(2.45rem, 5vw, 4.2rem); line-height: 1.05; font-weight: 600; }
+.flashcard-ipa { font: 400 max(16px, 1rem)/1.4 system-ui, sans-serif; color: #736780; margin-top: .45rem; }
+.collection-flashcard-context, .collection-flashcard-sub { font-size: max(21px, 1.35rem); text-wrap: balance; }
+.collection-flashcard-context { margin-top: 1.35rem; color: #453c50; }
+.collection-flashcard-sub { margin-top: .45rem; color: #614f70; }
+.collection-flashcard .word-highlight { background: #e0cdf9; color: #48266d; padding: 0 .15em; border-radius: .2em; }
+.flashcard-reveal, .collection-practice-actions button {
+  font-size: max(19px, 1.15rem); min-height: 2.85rem; padding: .55rem 1.5rem;
+  background: #241b2d; color: white; border-radius: .55rem; font-weight: 600;
+}
+.collection-flashcard-face:hover .flashcard-reveal, .collection-practice-actions .is-primary:hover { background: #50386a; }
+.collection-flashcard-term { margin-top: .4rem; font-weight: 600; font-size: 2rem; color: #69429b; }
+.collection-practice-actions { justify-content: center; background: #f7f4fa; border-radius: 0 0 1.15rem 1.15rem; padding: 0 1rem 1.4rem; }
+.collection-practice-actions button { flex: 1; max-width: 12rem; }
+.collection-practice-actions button:first-child { background: transparent; color: #40324d; border: 1px solid #baabc9; }
+.collection-practice-actions button:first-child:hover { background: #ece3f6; }
+.is-revealed .collection-flashcard-face, .collection-practice-done {
+  min-height: 19rem; border-radius: 1.15rem 1.15rem 0 0; border: 0; padding-bottom: .6rem;
+}
+.is-revealed .collection-flashcard-word { font-size: 2.4rem; }
+.is-revealed .flashcard-reveal { color: #604a76; background: transparent; font-size: max(16px, 1rem); min-height: 2rem; padding: .25rem; }
+.is-revealed .collection-flashcard-face:hover .flashcard-reveal { background: transparent; text-decoration: underline; }
+.collection-practice-done { gap: 1rem; font-size: 1.25rem; }
+.collection-practice-done svg { color: #71509a; width: 3rem; height: 3rem; }
+@media (max-width: 600px) {
+  .collection-practice-bar > span { width: 100%; }
+  .collection-practice-bar button { flex: auto; padding-inline: .35rem; }
+  .collection-flashcard-face { padding-inline: 1rem; }
+  .collection-practice-actions button { padding-inline: .25rem; }
+  .collection-practice { margin-top: 0; }
+}

@@ -1,17 +1,29 @@
-import {useEffect, useRef, useState} from "react";
+import {useEffect, useMemo, useRef, useState} from "react";
 import {databaseCatalog, defaultCatalog, watchLink} from "./media.js";
 import {getBrowserId} from "./collection-storage.js";
 
-export function useCatalog() {
+export function useCatalog(language) {
   const [catalog, setCatalog] = useState(null);
+  const [status, setStatus] = useState("loading");
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
-    fetch("/api/catalog", {signal: controller.signal})
-      .then(response => response.ok ? response.json() : null)
-      .then(data => { if (data?.configured) setCatalog(databaseCatalog(data)); })
-      .catch(() => {}); // The bundled catalog is available while the database is offline.
+    setStatus("loading");
+    fetch("/api/catalog", {signal: AbortSignal.any([controller.signal, AbortSignal.timeout(25000)])})
+      .then(response => response.ok ? response.json() : Promise.reject())
+      .then(data => {
+        if (controller.signal.aborted) return;
+        if (data.configured) setCatalog(databaseCatalog(data));
+        setStatus("ready");
+      })
+      .catch(() => { if (!controller.signal.aborted) setStatus("failed"); });
     return () => controller.abort();
-  }, []);
+  }, [attempt]);
+  async function refresh() {
+    const response = await fetch("/api/catalog");
+    if (!response.ok) throw new Error("Could not reload catalog.");
+    setCatalog(databaseCatalog(await response.json()));
+  }
   async function removeFilm(slug) {
     const response = await fetch("/api/catalog/" + encodeURIComponent(slug), {
       method: "DELETE", signal: AbortSignal.timeout(25000)
@@ -25,10 +37,21 @@ export function useCatalog() {
     setCatalog(current => ({...current, films: current.films.filter(film => film.image !== slug)}));
   }
 
-  return {catalog: catalog ?? defaultCatalog, editable: Boolean(catalog), removeFilm};
+  const localized = useMemo(() => {
+    if (!catalog) return defaultCatalog;
+    const films = catalog.films.map(film => ({
+      ...film,
+      originalTitle: film.title,
+      originalDescription: film.description,
+      title: language === "ru" && film.title_ru || film.title,
+      description: language === "ru" && film.description_ru || film.description
+    }));
+    return {...catalog, films};
+  }, [catalog, language]);
+  return {catalog: localized, editable: Boolean(catalog), status, retryCatalog: () => setAttempt(n => n + 1), refresh, removeFilm};
 }
 
-function bookmarkRequest(slug, saved) {
+function bookmarkRequest(slug, saved, personal = false) {
   const headers = {Authorization: "Bearer " + getBrowserId()};
   const options = {headers, signal: AbortSignal.timeout(25000)};
   let path = "/api/saved-videos";
@@ -36,7 +59,7 @@ function bookmarkRequest(slug, saved) {
     path += "/" + encodeURIComponent(slug);
     headers["Content-Type"] = "application/json";
     options.method = "PUT";
-    options.body = JSON.stringify({saved});
+    options.body = JSON.stringify({saved, private: personal});
   }
   return fetch(path, options).then(response => {
     if (!response.ok) throw new Error("Could not sync bookmarks");
@@ -75,13 +98,13 @@ export function useSavedVideos(catalog, uploads, enabled) {
       showSaved(new Set(selection.current));
     }
     apply(next);
-    if (film.url) return;
+    const personal = Boolean(film.url && !film.image);
 
     const change = {};
     touched.current.set(key, change);
     queue.current = queue.current.then(async () => {
       try {
-        await bookmarkRequest(film.image ?? film.id, next);
+        await bookmarkRequest(film.image ?? film.id, next, personal);
         if (touched.current.get(key) === change) showFailure(false);
       } catch {
         if (touched.current.get(key) === change) {

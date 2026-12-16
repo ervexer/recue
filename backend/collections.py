@@ -22,7 +22,9 @@ class Word(BaseModel):
     sourceId: str
     title: str
     word: str
-    context: str
+    context: str = ""
+    transcription: str = ""
+    examples: str = ""
     translation: str = ""
     translationTerm: Annotated[str, Field(max_length=160)] = ""
     time: Annotated[float, Field(strict=True, ge=0, le=1e12, allow_inf_nan=False)]
@@ -65,7 +67,7 @@ def read_snapshot(connection: Connection, user_id: int) -> dict:
     words = connection.execute("""
         SELECT card.client_id AS id, COALESCE(folder.client_id, 'favorites') AS "groupId",
             card.source_key AS "sourceId", card.source_title AS title, card.expression AS word,
-            card.translation, card.translated_expression AS "translationTerm", card.source_text AS context, card.source_ms::float8 / 1000 AS time
+            card.transcription, card.examples, card.translation, card.translated_expression AS "translationTerm", card.source_text AS context, card.source_ms::float8 / 1000 AS time
         FROM vocabulary_cards card
         LEFT JOIN collection_items item ON item.card_id = card.id AND item.is_primary
         LEFT JOIN word_collections folder ON folder.id = item.collection_id
@@ -93,6 +95,12 @@ def resolve_videos(connection: Connection, user_id: int, words: list[Word]) -> d
         key: catalog_by_title[key[6:]] for key in sources
         if key.startswith("title:") and key[6:] in catalog_by_title
     }
+    slugs = [key[8:] for key in sources if key.startswith("catalog:")]
+    if slugs:
+        rows = connection.execute("""
+            SELECT source_key, id FROM videos WHERE owner_id IS NULL AND source_key = ANY(%s::text[])
+        """, (slugs,)).fetchall()
+        resolved.update({"catalog:" + row["source_key"]: row["id"] for row in rows})
     owned = {key: title for key, title in sources.items() if key not in resolved}
     if owned:
         with connection.cursor() as cursor:
@@ -122,19 +130,29 @@ def write_snapshot(connection: Connection, user_id: int, snapshot: Snapshot) -> 
         cursor.executemany("""
             INSERT INTO vocabulary_cards (
                 user_id, video_id, client_id, source_key, source_title, expression, translation,
-                translated_expression, source_text, source_ms, sort_order
+                transcription, examples, translated_expression, source_text, source_ms, sort_order
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (user_id, client_id) DO UPDATE SET video_id = excluded.video_id,
                 source_key = excluded.source_key, source_title = excluded.source_title,
-                expression = excluded.expression, translation = excluded.translation,
-                translated_expression = excluded.translated_expression,
+                expression = excluded.expression,
+                translation = COALESCE(excluded.translation,
+                    CASE WHEN vocabulary_cards.source_text = excluded.source_text THEN vocabulary_cards.translation END),
+                transcription = COALESCE(excluded.transcription,
+                    CASE WHEN lower(vocabulary_cards.expression) = lower(excluded.expression) THEN vocabulary_cards.transcription END),
+                examples = COALESCE(excluded.examples,
+                    CASE WHEN lower(vocabulary_cards.expression) = lower(excluded.expression) THEN vocabulary_cards.examples END),
+                translated_expression = COALESCE(excluded.translated_expression,
+                    CASE WHEN lower(vocabulary_cards.expression) = lower(excluded.expression) THEN vocabulary_cards.translated_expression END),
                 source_text = excluded.source_text, source_ms = excluded.source_ms,
                 sort_order = excluded.sort_order, archived_at = NULL
         """, [
             (user_id, videos[word.sourceId], word.id, word.sourceId, word.title, word.word,
              word.translation if "translation" in word.model_fields_set else None,
-             word.translationTerm or None, word.context, round(word.time * 1000), position)
+             word.transcription if "transcription" in word.model_fields_set else None,
+             word.examples if "examples" in word.model_fields_set else None,
+             word.translationTerm if "translationTerm" in word.model_fields_set else None,
+             word.context, round(word.time * 1000), position)
             for position, word in enumerate(snapshot.words)
         ])
 
