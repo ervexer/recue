@@ -1,10 +1,83 @@
+import {t} from "./i18n.js";
 import React, {useEffect, useRef, useState} from "react";
-import Hls from "hls.js";
+import {captionParts, dialogueHints, selectedPhrase} from "./media/dialogue.js";
+import {Playback} from "./playback.js";
+import {ContextText} from "./collections.jsx";
 import {analyzePhrase, formatTime} from "./media.js";
 
-const wordPattern = /[\p{L}\p{N}]+(?:[’'-][\p{L}\p{N}]+)*/u;
-const wordSeparator = new RegExp("(" + wordPattern.source + ")", "u");
 const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+const MAX_PHRASE_LENGTH = 160; // AnalyzeRequest.word
+
+// Clamp to the nearest word, including gaps and the ends of wrapped lines.
+function nearestWord(event) {
+  let nearest;
+  let bestY = Infinity, bestX = Infinity;
+  for (const button of event.currentTarget.querySelectorAll("button")) {
+    const rect = button.getBoundingClientRect();
+    const dy = Math.max(rect.top - event.clientY, event.clientY - rect.bottom, 0);
+    const dx = Math.max(rect.left - event.clientX, event.clientX - rect.right, 0);
+    if (dy < bestY || (dy === bestY && dx < bestX)) {
+      nearest = Number(button.dataset.part);
+      bestY = dy;
+      bestX = dx;
+    }
+  }
+  return nearest;
+}
+
+function CaptionLine({text, onSelectionStart, onInspect}) {
+  const [drag, setDrag] = useState(null);
+  const parts = drag?.parts ?? captionParts(text);
+  const pointerId = drag?.pointerId;
+
+  useEffect(() => {
+    if (pointerId == null) return;
+    const cancel = () => setDrag(null);
+    const onKey = event => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        cancel();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("blur", cancel);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("blur", cancel);
+    };
+  }, [pointerId]);
+
+  function startSelection(event) {
+    if (event.pointerType !== "mouse" || event.button !== 0 || !event.target.matches("button")) return;
+    const start = Number(event.target.dataset.part);
+    // Capture on the parent so mouse release cannot also click a word.
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setDrag({pointerId: event.pointerId, parts, context: onSelectionStart(), start, end: start});
+  }
+
+  function moveSelection(event) {
+    if (event.pointerId !== pointerId) return;
+    const end = nearestWord(event);
+    if (end !== drag.end) setDrag({...drag, end});
+  }
+
+  function finishSelection(event) {
+    if (event.pointerId !== pointerId) return;
+    setDrag(null);
+    onInspect(selectedPhrase(parts, drag.start, drag.end), drag.context);
+  }
+
+  return <p id="watch-cue" onPointerDown={startSelection} onPointerMove={moveSelection}
+    onPointerUp={finishSelection} onLostPointerCapture={() => setDrag(null)} onPointerCancel={() => setDrag(null)}>
+    {parts.map((part, index) => {
+      const selected = drag && index >= Math.min(drag.start, drag.end) && index <= Math.max(drag.start, drag.end);
+      const className = selected ? "cue-selected" : undefined;
+      return index % 2
+        ? <button type="button" key={index} data-part={index} className={className} onClick={() => onInspect(part)}>{part}</button>
+        : <span key={index} className={className}>{part}</span>;
+    })}
+  </p>;
+}
 
 let entityDecoder = null;
 function decodeHtmlEntities(raw) {
@@ -46,6 +119,7 @@ function cleanCueText(cueOrText) {
   return cleaned;
 }
 
+let hlsModule;
 let youtubeApiPromise = null;
 function loadYouTubeApi() {
   if (window.YT?.Player) return Promise.resolve(window.YT);
@@ -154,11 +228,14 @@ function IconStar({filled}) {
   </svg>;
 }
 
-export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSelectCollection, onSave, onMoveWord, onRemove, onBack}) {
+export function Watch({preferences, change, route, profile, onEnrich, collections, saved, onToggleFilm, onAddVideo, onSelectCollection, onSave, onMoveWord, onRemove, onBack}) {
   const {film, details, media, back, label} = route;
   const source = media || film;
-  const sourceId = source.wordSourceId || "title:" + source.title.toLowerCase();
+  const legacySource = "title:" + (source.originalTitle || source.title).toLowerCase();
+  const sourceId = source.wordSourceId || (source.slug ? "catalog:" + source.slug : legacySource);
   const isYouTube = Boolean(media?.youtube_id);
+  // Direct links and YouTube do not need the HLS engine.
+  const Hls = media?.hls ? React.use(hlsModule ??= import("hls.js")).default : null;
   const player = useRef(null);
   const ytContainer = useRef(null);
   const ytPlayer = useRef(null);
@@ -183,13 +260,15 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
   const [nativeAudioSupported, setNativeAudioSupported] = useState(false);
 
   const [activeWord, setActiveWord] = useState(null);
+  const inspecting = activeWord && !activeWord.id;
+  const phraseTooLong = inspecting && Array.from(activeWord.word).length > MAX_PHRASE_LENGTH;
   const [aiState, setAiState] = useState({loading: false, data: null, error: ""});
   const [aiRetryKey, setAiRetryKey] = useState(0);
-  const [showRussian, setShowRussian] = useState(true);
-  const [captionSize, setCaptionSize] = useState(100);
-  const [captionBackground, setCaptionBackground] = useState("dark");
-  const [pauseOnWordClick, setPauseOnWordClick] = useState(true);
-
+  const playback = React.useContext(Playback);
+  const {size: captionSize, background: captionBackground, pauseOnWordClick} = preferences;
+  const setCaptionSize = size => change({size});
+  const setCaptionBackground = background => change({background});
+  const setPauseOnWordClick = value => change({pauseOnWordClick: value});
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -200,20 +279,21 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
   const [openMenu, setOpenMenu] = useState(null); // null | "settings" | "cc"
   const [settingsTab, setSettingsTab] = useState("main");
 
-  const [resumePoint, setResumePoint] = useState(null);
+  const resumePoint = playback.get(film).position / 1000;
   const [started, setStarted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [failed, setFailed] = useState(false);
 
   const subtitles = media?.subtitles || Object.entries(media?.tracks || {}).map(([lang, url]) => ({
-    id: lang, lang, label: lang === "en" ? "English" : lang === "ru" ? "Russian" : lang, url
+    id: lang, lang, label: lang === "en" ? t("English") : lang === "ru" ? t("Russian") : lang, url
   }));
-  const notes = collections.words.filter(note => note.sourceId === sourceId);
+  const notes = collections.words.filter(note => note.sourceId === sourceId || route.linkedSources?.includes(note.sourceId) ||
+    (source.slug && note.sourceId === legacySource));
   const savedActiveNote = activeWord
     ? notes.find(note => note.word.toLowerCase() === activeWord.word.toLowerCase() && Math.abs(note.time - activeWord.time) < 0.5)
     : null;
   const text = cleanCueText(cue);
-  const metadata = [details?.genre, details?.years || details?.year, details?.seasons && details.seasons + " seasons"];
+  const metadata = [details?.genres?.length ? details.genres.map(t).join(" · ") : t(details?.genre), details?.years || details?.year, details?.seasons && details.seasons + " " + t("seasons")];
   const currentSubtitle = subtitles.find(track => track.id === mainId);
   const currentTranslation = subtitles.find(track => track.id === translationId);
   const audioOptions = audioTracks.length ? audioTracks.map((track, index) => ({
@@ -223,29 +303,38 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
   }));
   const canChooseAudio = !isYouTube && audioOptions.length > 0 && (Boolean(hlsRef.current) || nativeAudioSupported);
   const progressId = source.slug || film.slug || source.id || film.id || film.image || sourceId;
-  const progressKey = "recue-watch-progress:" + progressId;
+  const progressKey = film.image || film.id;
+  const finished = useRef(false);
+  const lastTime = useRef(0);
+  function persist(time) {
+    if (!finished.current && time > 0) playback.save(film, time);
+  }
+  function complete() {
+    finished.current = true;
+    lastTime.current = 0;
+    playback.save(film, 0, true);
+  }
+  useEffect(() => {
+    const flush = () => persist(ytPlayer.current?.getCurrentTime?.() || player.current?.currentTime || lastTime.current);
+    const visibility = () => { if (document.hidden) flush(); };
+    document.addEventListener("visibilitychange", visibility);
+    window.addEventListener("pagehide", flush);
+    return () => {
+      flush();
+      document.removeEventListener("visibilitychange", visibility);
+      window.removeEventListener("pagehide", flush);
+    };
+  }, [media]);
+  useEffect(() => {
+    if (!openMenu) return;
+    const dismiss = event => {
+      if (!event.target.closest(".watch-popover, .watch-controls-right, #watch-video, .watch-click-shield")) setOpenMenu(null);
+    };
+    document.addEventListener("pointerdown", dismiss);
+    return () => document.removeEventListener("pointerdown", dismiss);
+  }, [openMenu]);
 
   useEffect(() => { heading.current.focus({preventScroll: true}); }, []);
-
-  // Load persisted player & caption preferences
-  useEffect(() => {
-    try {
-      const savedStyle = JSON.parse(localStorage.getItem("recue-caption-style-v1") || "{}");
-      if (savedStyle.size) setCaptionSize(Number(savedStyle.size));
-      if (savedStyle.background) setCaptionBackground(savedStyle.background);
-      if (typeof savedStyle.pauseOnWordClick === "boolean") setPauseOnWordClick(savedStyle.pauseOnWordClick);
-    } catch { /* Use defaults when storage is unavailable. */ }
-  }, []);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem("recue-caption-style-v1", JSON.stringify({
-        size: captionSize,
-        background: captionBackground,
-        pauseOnWordClick
-      }));
-    } catch { /* Preferences are optional. */ }
-  }, [captionSize, captionBackground, pauseOnWordClick]);
 
   // HTML5 / HLS video initialization
   useEffect(() => {
@@ -364,7 +453,7 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
             setVolume((event.target.getVolume?.() ?? 100) / 100);
             setMuted(Boolean(event.target.isMuted?.()));
             try {
-              const jumpTo = Number(sessionStorage.getItem("recue-watch-seek:" + progressId));
+              const jumpTo = Number(sessionStorage.getItem("recue-watch-seek:" + progressId) ?? NaN);
               if (Number.isFinite(jumpTo) && jumpTo >= 0) {
                 sessionStorage.removeItem("recue-watch-seek:" + progressId);
                 event.target.seekTo?.(jumpTo, true);
@@ -372,30 +461,21 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
                 return;
               }
             } catch {}
-            try {
-              const savedPos = Number(localStorage.getItem(progressKey));
-              if (Number.isFinite(savedPos) && savedPos > 1 && (!dur || savedPos < dur - 5)) {
-                setResumePoint(savedPos);
-              }
-            } catch {}
           },
           onStateChange: event => {
             if (cancelled) return;
             const state = event.data;
             if (state === YT.PlayerState.PLAYING) {
+              finished.current = false;
               setStarted(true);
               setPlaying(true);
-              setResumePoint(null);
             } else if (state === YT.PlayerState.PAUSED) {
               setPlaying(false);
               const t = event.target.getCurrentTime?.() || 0;
-              if (t > 1) {
-                try { localStorage.setItem(progressKey, String(t)); } catch {}
-              }
+              persist(t);
             } else if (state === YT.PlayerState.ENDED) {
               setPlaying(false);
-              try { localStorage.removeItem(progressKey); } catch {}
-              setResumePoint(null);
+              complete();
             }
           },
           onError: () => {
@@ -411,12 +491,12 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
         if (!yt || typeof yt.getCurrentTime !== "function") return;
         const t = yt.getCurrentTime();
         const dur = yt.getDuration?.() || 0;
-        if (Number.isFinite(t)) setCurrentTime(t);
+        if (Number.isFinite(t)) { lastTime.current = t; setCurrentTime(t); }
         if (Number.isFinite(dur) && dur > 0) setDuration(dur);
         const now = Date.now();
         if (t > 1 && now - lastSaved > 5000) {
           lastSaved = now;
-          try { localStorage.setItem(progressKey, String(t)); } catch {}
+          persist(t);
         }
       }, 120);
     }).catch(() => {
@@ -428,7 +508,7 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
       if (pollTimer) clearInterval(pollTimer);
       try {
         const t = ytPlayer.current?.getCurrentTime?.();
-        if (Number.isFinite(t) && t > 1) localStorage.setItem(progressKey, String(t));
+        persist(t);
       } catch {}
       try { ytPlayer.current?.destroy?.(); } catch {}
       ytPlayer.current = null;
@@ -472,68 +552,60 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
     if (!video || !media) return;
     let lastSaved = 0;
     const readProgress = () => {
+      if (!video.readyState) return;
       if (Number.isFinite(video.duration)) setDuration(video.duration);
       try {
-        const jumpTo = Number(sessionStorage.getItem("recue-watch-seek:" + progressId));
+        const jumpTo = Number(sessionStorage.getItem("recue-watch-seek:" + progressId) ?? NaN);
         if (Number.isFinite(jumpTo) && jumpTo >= 0) {
           sessionStorage.removeItem("recue-watch-seek:" + progressId);
           video.currentTime = jumpTo;
           video.play().catch(() => {});
-          setResumePoint(null);
+
           return;
         }
       } catch {}
-      try {
-        const savedPos = Number(localStorage.getItem(progressKey));
-        const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : (media?.duration || 0);
-        if (Number.isFinite(savedPos) && savedPos > 1 && (!dur || savedPos < dur - 5))
-          setResumePoint(savedPos);
-        else setResumePoint(null);
-      } catch { setResumePoint(null); }
     };
     const saveProgress = (force = false) => {
-      if (Number.isFinite(video.currentTime)) setCurrentTime(video.currentTime);
+      if (Number.isFinite(video.currentTime)) { lastTime.current = video.currentTime; setCurrentTime(video.currentTime); }
       if (!Number.isFinite(video.currentTime) || video.currentTime < 1 || video.ended) return;
       const now = Date.now();
       if (!force && now - lastSaved < 5000) return;
       lastSaved = now;
-      try { localStorage.setItem(progressKey, String(video.currentTime)); } catch {}
-      if (video.paused && Number.isFinite(video.duration) && video.currentTime < video.duration - 10)
-        setResumePoint(video.currentTime);
+      persist(video.currentTime);
     };
+    const updateTime = () => saveProgress();
     const saveProgressNow = () => saveProgress(true);
-    const onPlay = () => { setPlaying(true); setStarted(true); setResumePoint(null); };
+    const onPlay = () => { finished.current = false; setPlaying(true); setStarted(true); };
     const onPause = () => { setPlaying(false); saveProgress(true); };
     const onVolume = () => { setVolume(video.volume); setMuted(video.muted); };
     const onRate = () => setPlaybackRate(video.playbackRate);
     const handleEnded = () => {
       setPlaying(false);
-      try { localStorage.removeItem(progressKey); } catch {}
-      setResumePoint(null);
+      complete();
     };
     video.addEventListener("loadedmetadata", readProgress);
     video.addEventListener("durationchange", readProgress);
-    video.addEventListener("timeupdate", saveProgress);
+    video.addEventListener("timeupdate", updateTime);
     video.addEventListener("play", onPlay);
     video.addEventListener("pause", onPause);
     video.addEventListener("seeked", saveProgressNow);
     video.addEventListener("volumechange", onVolume);
     video.addEventListener("ratechange", onRate);
     video.addEventListener("ended", handleEnded);
-    window.addEventListener("pagehide", saveProgressNow);
+
     readProgress();
     return () => {
       saveProgress(true);
       video.removeEventListener("loadedmetadata", readProgress);
       video.removeEventListener("durationchange", readProgress);
-      video.removeEventListener("timeupdate", saveProgress);
+      video.removeEventListener("timeupdate", updateTime);
       video.removeEventListener("play", onPlay);
       video.removeEventListener("pause", onPause);
       video.removeEventListener("seeked", saveProgressNow);
       video.removeEventListener("volumechange", onVolume);
       video.removeEventListener("ratechange", onRate);
       video.removeEventListener("ended", handleEnded);
-      window.removeEventListener("pagehide", saveProgressNow);
+
     };
   }, [media, progressKey, isYouTube]);
 
@@ -545,11 +617,11 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
 
   // Default subtitle selection when media changes
   useEffect(() => {
-    const preferred = subtitles.find(track => track.lang === "en") || subtitles[0];
+    const preferred = profile.subtitleLanguage && (subtitles.find(track => track.lang === profile.subtitleLanguage) || subtitles[0]);
     const translation = subtitles.find(track => track.lang === "ru" && track.id !== preferred?.id);
     setMainId(preferred?.id || null);
     lastMainId.current = preferred?.id || null;
-    setTranslationId(translation?.id || null);
+    setTranslationId(preferred && translation?.id || null);
     setCue(null);
     setTranslationCueText("");
   }, [media]);
@@ -591,18 +663,19 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
   }
 
   useEffect(() => {
-    if (!playing || openMenu || activeWord) {
+    if (!playing || openMenu || inspecting) {
       clearTimeout(hideTimer.current);
       setControlsVisible(true);
     } else {
       revealControls();
     }
     return () => clearTimeout(hideTimer.current);
-  }, [playing, openMenu, activeWord]);
+  }, [playing, openMenu, inspecting]);
 
   // Keyboard shortcuts: Space (play/pause), Left/Right arrows (-/+10s), Escape (close menus)
   useEffect(() => {
     const onKey = event => {
+      if (event.defaultPrevented || event.target.closest?.("dialog, header")) return;
       if (event.key === "Escape") {
         if (openMenu) setOpenMenu(null);
         else if (activeWord) setActiveWord(null);
@@ -736,47 +809,72 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
   }
 
   function continueWatching() {
-    if (resumePoint == null) return;
+    if (!(resumePoint > 0)) return;
     seekTo(resumePoint);
     playMedia();
-    setResumePoint(null);
   }
 
-  function openWordInspector(word) {
-    const trimmed = word.trim();
-    if (!trimmed) return;
+  function beginSelection() {
+    if (pauseOnWordClick) pauseMedia();
     const time = cue?.startTime ?? currentTime;
-    const translation = isYouTube
+    const cues = isYouTube ? ytCuesById[mainId] : trackRefs.current[mainId]?.track.cues;
+    const hints = dialogueHints(cues, cue, cleanCueText);
+    const caption = isYouTube
       ? translationCueText
       : (cleanCueText(trackRefs.current[translationId]?.track.activeCues?.[0]) || translationCueText);
-    setOpenMenu(null);
-    setAiRetryKey(0);
-    setActiveWord({word: trimmed, time, context: text, translation});
-    if (pauseOnWordClick) pauseMedia();
+    return {time, context: text, caption, hints};
   }
 
-  // Fetch AI contextual translation & explanation when a word is inspected
+  function openWordInspector(word, snapshot = beginSelection()) {
+    const trimmed = word.trim();
+    if (!trimmed) return;
+    setOpenMenu(null);
+    setAiRetryKey(0);
+    setAiState({loading: true, data: null, error: ""});
+    setActiveWord({word: trimmed, ...snapshot});
+  }
+
+  // Keep an in-flight analysis alive if the user starred the word before it finished.
+  const pendingAnalysis = useRef(null);
   useEffect(() => {
-    if (!activeWord?.word) {
+    if (!activeWord?.word || phraseTooLong) {
+      setAiState({loading: false, data: null, error: ""});
+      return;
+    }
+    if (activeWord.translationTerm && activeWord.transcription && activeWord.examples && !aiRetryKey) {
       setAiState({loading: false, data: null, error: ""});
       return;
     }
     const controller = new AbortController();
+    const job = {savedId: savedActiveNote?.id};
+    pendingAnalysis.current = job;
     setAiState({loading: true, data: null, error: ""});
     analyzePhrase({
       word: activeWord.word,
       context: activeWord.context || activeWord.word,
+      ...activeWord.hints,
       targetLanguage: "ru",
       force: aiRetryKey > 0,
       signal: controller.signal
     }).then(data => {
-      if (!controller.signal.aborted) setAiState({loading: false, data, error: ""});
+      if (controller.signal.aborted) return;
+      if (job.savedId && (!savedActiveNote ||
+        (!savedActiveNote.translationTerm && data.translation) ||
+        (!savedActiveNote.translation && data.context_translation) ||
+        (!savedActiveNote.transcription && data.transcription) ||
+        (!savedActiveNote.examples && data.example))) {
+        onEnrich(job.savedId, data, savedActiveNote ? undefined : activeWord.caption);
+      }
+      if (pendingAnalysis.current === job) setAiState({loading: false, data, error: ""});
     }).catch(error => {
-      if (error.name === "AbortError" || controller.signal.aborted) return;
+      if (error.name === "AbortError" || controller.signal.aborted || pendingAnalysis.current !== job) return;
       setAiState({loading: false, data: null, error: error.message || "Не удалось разобрать слово."});
     });
-    return () => controller.abort();
-  }, [activeWord?.word, activeWord?.context, aiRetryKey]);
+    return () => {
+      pendingAnalysis.current = null;
+      if (!job.savedId) controller.abort();
+    };
+  }, [activeWord, aiRetryKey, phraseTooLong]);
 
   function toggleStarActiveWord() {
     if (!activeWord) return;
@@ -784,18 +882,22 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
       onRemove(savedActiveNote.id);
       return;
     }
-    onSave(source, sourceId, {
-      id: crypto.randomUUID(),
-      word: activeWord.word,
+    const id = crypto.randomUUID();
+    if (pendingAnalysis.current) pendingAnalysis.current.savedId = id;
+    onSave(route.wordLibrary || source, sourceId, {
+      id,
+      word: activeWord.word.toLowerCase(),
+      transcription: aiState.data?.transcription || "",
+      examples: aiState.data?.example || "",
       time: activeWord.time,
       context: activeWord.context,
-      translation: activeWord.translation || aiState.data?.context_translation || "",
-      translationTerm: activeWord.translationTerm || aiState.data?.translation || ""
+      translation: aiState.data?.context_translation || activeWord.caption || "",
+      translationTerm: activeWord.translationTerm || aiState.data?.translation?.slice(0, 160) || ""
     });
   }
 
   function handleVideoScreenClick() {
-    if (activeWord || openMenu) {
+    if (inspecting || openMenu) {
       setActiveWord(null);
       setOpenMenu(null);
       return;
@@ -803,10 +905,14 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
     if (media && !failed) togglePlay();
   }
 
+  const term = activeWord?.translationTerm || aiState.data?.translation || savedActiveNote?.translationTerm;
+  const ipa = activeWord?.transcription || aiState.data?.transcription || savedActiveNote?.transcription;
+  const translated = activeWord?.translation || aiState.data?.context_translation || savedActiveNote?.translation || activeWord?.caption;
+  const examples = activeWord?.examples || aiState.data?.example || savedActiveNote?.examples;
   const currentQualityLabel = qualityIndex === -1
-    ? "Auto"
-    : (qualityLevels.find(level => level.index === qualityIndex)?.height + "p" || "Auto");
-  const currentAudioLabel = audioOptions[audioIndex]?.label || "Default";
+    ? t("Auto")
+    : (qualityLevels.find(level => level.index === qualityIndex)?.height + "p" || t("Auto"));
+  const currentAudioLabel = audioOptions[audioIndex]?.label || t("Default");
   const showControlsBar = Boolean(media) && !failed && (controlsVisible || !playing || Boolean(openMenu));
 
   return <main id="watch-page" aria-labelledby="watch-title">
@@ -815,7 +921,7 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
         event.preventDefault();
         onBack(back);
       }
-    }}>{label}</a><span id="watch-crumb">{film.title}</span></div>
+    }}>{t(label)}</a><span id="watch-crumb">{film.title}</span></div>
     <div className="watch-layout">
       <section aria-labelledby="watch-title">
         <div className="watch-heading">
@@ -828,7 +934,7 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
           className={"watch-screen" + (showControlsBar ? " controls-visible" : "")}
           ref={screen}
           onMouseMove={revealControls}
-          onMouseLeave={() => { if (playing && !openMenu && !activeWord) setControlsVisible(false); }}
+          onMouseLeave={() => { setOpenMenu(null); if (playing && !inspecting) setControlsVisible(false); }}
           style={{
             "--watch-caption-scale": captionSize / 100,
             "--watch-caption-size": `${captionSize}%`,
@@ -836,14 +942,14 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
           }}
         >
           {isYouTube ? <>
-            <div ref={ytContainer} className="watch-youtube-frame" aria-label="YouTube video player"/>
+            <div ref={ytContainer} className="watch-youtube-frame" aria-label={t("YouTube video player")}/>
             <div className="watch-click-shield" onClick={handleVideoScreenClick} onDoubleClick={toggleFullscreen}/>
           </> : <video
             id="watch-video"
             ref={player}
             playsInline
             preload="metadata"
-            aria-label="Video player"
+            aria-label={t("Video player")}
             src={media?.hls ? undefined : media?.url}
             onClick={handleVideoScreenClick}
             onDoubleClick={toggleFullscreen}
@@ -853,180 +959,173 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
             {subtitles.map(track => <track key={track.id} ref={element => {
               if (element) trackRefs.current[track.id] = element;
               else delete trackRefs.current[track.id];
-            }} kind="subtitles" label={track.label} srcLang={track.lang} src={track.url}/>)}
+            }} kind="subtitles" label={t(track.label)} srcLang={track.lang} src={track.url}/>)}
           </video>}
 
           {currentSubtitle && mainId && <div id="watch-caption-overlay" aria-live="off">
-            <p id="watch-cue">{text.trim() ? text.split(wordSeparator).map((part, index) =>
-              wordPattern.test(part) ? <button type="button" key={index} onClick={event => {
-                event.stopPropagation();
-                openWordInspector(part);
-              }}>{part}</button> : part
-            ) : null}</p>
+            <CaptionLine key={mainId} text={text} onSelectionStart={beginSelection} onInspect={openWordInspector}/>
           </div>}
 
-          <button type="button" id="watch-play" aria-label="Play" hidden={!media || started || failed} onClick={event => {
+          <button type="button" id="watch-play" aria-label={t("Play")} hidden={!media || playing || failed || Boolean(inspecting || openMenu)} onClick={event => {
             event.stopPropagation();
             playMedia();
           }}/>
 
-          {activeWord && <aside className="watch-word-panel" aria-label="Selected word details" onClick={event => event.stopPropagation()}>
+          {playing && <div className="play-pulse" aria-hidden="true"><IconPlay/></div>}
+          {!started && !playing && !inspecting && !openMenu && media && !failed && resumePoint > 0 &&
+            <button type="button" id="watch-resume" onClick={continueWatching}>{t("Continue from")} {formatTime(resumePoint)}</button>}
+
+          {inspecting && <aside className="watch-word-panel" aria-label={t("Selected word details")} onClick={event => event.stopPropagation()}>
             <div className="watch-word-header">
-              <h2>{activeWord.word}</h2>
+              <h2>{activeWord.word.toLowerCase()} <small className="ipa">{ipa}</small></h2>
               <button
                 type="button"
                 className={"watch-word-star" + (savedActiveNote ? " is-saved" : "")}
+                hidden={phraseTooLong}
                 aria-pressed={Boolean(savedActiveNote)}
-                aria-label={savedActiveNote ? "Remove from collection" : "Add to collection"}
-                title={savedActiveNote ? "Remove from collection" : "Add to collection"}
+                aria-label={savedActiveNote ? t("Remove from collection") : t("Add to collection")}
+                title={savedActiveNote ? t("Remove from collection") : t("Add to collection")}
                 onClick={toggleStarActiveWord}
               >
                 <IconStar filled={Boolean(savedActiveNote)}/>
               </button>
-              <button type="button" className="watch-word-close" aria-label="Close word details" onClick={() => setActiveWord(null)}>×</button>
+              <button type="button" className="watch-word-close" aria-label={t("Close word details")} onClick={() => setActiveWord(null)}>×</button>
             </div>
             <div className="watch-ai-box" lang="ru">
-              {aiState.loading && <p className="watch-ai-status">Анализирую контекст…</p>}
+              {phraseTooLong && <p role="alert">{t("Select a shorter phrase (up to 160 characters).")}</p>}
+              {!phraseTooLong && aiState.loading && <p className="watch-ai-status">{t("Analyzing context…")}</p>}
               {aiState.error && <div className="watch-ai-error">
                 <p role="alert">{aiState.error}</p>
-                <button type="button" onClick={() => setAiRetryKey(value => value + 1)}>Повторить</button>
+                <button type="button" onClick={() => setAiRetryKey(value => value + 1)}>{t("Retry")}</button>
               </div>}
-              {aiState.data && <>
-                {aiState.data.translation && <p className="watch-ai-translation">{aiState.data.translation}</p>}
-                {(aiState.data.base_form || aiState.data.part_of_speech) && <div className="watch-ai-meta">
-                  {aiState.data.base_form && <span>{aiState.data.base_form}</span>}
-                  {aiState.data.part_of_speech && <span>{aiState.data.part_of_speech}</span>}
-                </div>}
-                {aiState.data.explanation && <>
-                  <p className="watch-word-label">Context explanation</p>
-                  <p className="watch-ai-text">{aiState.data.explanation}</p>
-                </>}
-                {aiState.data.example && <>
-                  <p className="watch-word-label">Example</p>
-                  <p className="watch-ai-example">{aiState.data.example}</p>
-                </>}
-              </>}
+              {term && <p className="watch-ai-translation">{term}</p>}
             </div>
-            <p className="watch-word-label">Context</p>
-            <p className="watch-word-context">{activeWord.context}</p>
-            {(activeWord.translation || aiState.data?.context_translation) && showRussian && <>
-              <p className="watch-word-label">Translation</p>
-              <p className="watch-word-context" lang="ru">{activeWord.translation || aiState.data?.context_translation}</p>
-            </>}
+            <div className="watch-context-heading">
+              <p className="watch-word-label">{t("Context")}</p>
+              {aiState.data && <button type="button" onClick={() => setAiRetryKey(value => value + 1)}>
+                {t("Translate again")}
+              </button>}
+            </div>
+            <p className="watch-word-context"><ContextText text={activeWord.context} term={activeWord.word}/></p>
+            {translated && <p className="watch-word-context" lang="ru"><ContextText text={translated} term={term}/></p>}
+            {examples && <><p className="watch-word-label">{t("Examples")}</p>
+              <p className="examples"><ContextText text={examples} term={activeWord.word}/></p></>}
+            {aiState.data?.explanation && <p className="watch-ai-text">{aiState.data.explanation}</p>}
             {savedActiveNote && onMoveWord && <label className="watch-word-collection">
-              <span className="watch-word-label">Collection</span>
+              <span className="watch-word-label">{t("Collection")}</span>
               <select
                 value={savedActiveNote.groupId}
                 onChange={event => onMoveWord(savedActiveNote.id, event.target.value)}
               >
-                {collections.groups.map(group => <option key={group.id} value={group.id}>{group.name}</option>)}
+                {collections.groups.map(group => <option key={group.id} value={group.id}>{group.id === "favorites" ? t(group.name) : group.name}</option>)}
               </select>
             </label>}
             <button type="button" className="watch-word-time" onClick={() => {
+              setActiveWord(null);
               seekTo(activeWord.time);
               playMedia();
-            }}>Go to {formatTime(activeWord.time)}</button>
+            }}>{t("Go to")} {formatTime(activeWord.time)}</button>
           </aside>}
 
-          {media && !failed && openMenu === "cc" && <div className="watch-popover watch-cc-popover" role="menu" aria-label="Subtitle settings" onClick={event => event.stopPropagation()}>
-            <div className="watch-popover-title">Subtitles</div>
-            <button type="button" className="watch-popover-item" aria-pressed={!mainId} onClick={() => { selectMainSubtitle(null); setOpenMenu(null); }}>Off</button>
+          {media && !failed && openMenu === "cc" && <div className="watch-popover watch-cc-popover" role="menu" aria-label={t("Subtitle settings")} onClick={event => event.stopPropagation()}>
+            <div className="watch-popover-title">{t("Subtitles")}</div>
+            <button type="button" className="watch-popover-item" aria-pressed={!mainId} onClick={() => { selectMainSubtitle(null); setOpenMenu(null); }}>{t("Off")}</button>
             {subtitles.map(track => <button type="button" key={track.id} className="watch-popover-item" aria-pressed={track.id === mainId} onClick={() => {
               selectMainSubtitle(track.id);
               setOpenMenu(null);
-            }}>{track.label}</button>)}
+            }}>{t(track.label)}</button>)}
             {subtitles.length > 1 && <>
               <div className="watch-popover-divider"/>
-              <div className="watch-popover-title">Translation</div>
-              <button type="button" className="watch-popover-item" aria-pressed={!translationId} onClick={() => setTranslationId(null)}>Off</button>
-              {subtitles.filter(track => track.id !== mainId).map(track => <button type="button" key={track.id} className="watch-popover-item" aria-pressed={track.id === translationId} onClick={() => setTranslationId(track.id)}>{track.label}</button>)}
+              <div className="watch-popover-title">{t("Translation")}</div>
+              <button type="button" className="watch-popover-item" aria-pressed={!translationId} onClick={() => { setTranslationId(null); setOpenMenu(null); }}>{t("Off")}</button>
+              {subtitles.filter(track => track.id !== mainId).map(track => <button type="button" key={track.id} className="watch-popover-item" aria-pressed={track.id === translationId} onClick={() => { setTranslationId(track.id); setOpenMenu(null); }}>{t(track.label)}</button>)}
             </>}
           </div>}
 
-          {media && !failed && openMenu === "settings" && <div className="watch-popover watch-settings-popover" role="menu" aria-label="Video settings" onClick={event => event.stopPropagation()}>
+          {media && !failed && openMenu === "settings" && <div className="watch-popover watch-settings-popover" role="menu" aria-label={t("Video settings")} onClick={event => event.stopPropagation()}>
             {settingsTab === "main" && <>
               {canChooseAudio && <button type="button" className="watch-popover-row" onClick={() => setSettingsTab("audio")}>
-                <span>Audio</span><span className="watch-popover-value">{currentAudioLabel} ›</span>
+                <span>{t("Audio")}</span><span className="watch-popover-value">{currentAudioLabel} ›</span>
               </button>}
               {subtitles.length > 0 && <button type="button" className="watch-popover-row" onClick={() => setSettingsTab("subtitles")}>
-                <span>Subtitles</span><span className="watch-popover-value">{currentSubtitle?.label || "Off"} ›</span>
+                <span>{t("Subtitles")}</span><span className="watch-popover-value">{t(currentSubtitle?.label) || t("Off")} ›</span>
               </button>}
               {subtitles.length > 1 && <button type="button" className="watch-popover-row" onClick={() => setSettingsTab("translation")}>
-                <span>Translation</span><span className="watch-popover-value">{currentTranslation?.label || "Off"} ›</span>
+                <span>{t("Translation")}</span><span className="watch-popover-value">{t(currentTranslation?.label) || t("Off")} ›</span>
               </button>}
               {!isYouTube && <button type="button" className="watch-popover-row" onClick={() => setSettingsTab("quality")}>
-                <span>Quality</span><span className="watch-popover-value">{qualityLevels.length ? currentQualityLabel : (sourceResolution || "Original")} ›</span>
+                <span>{t("Quality")}</span><span className="watch-popover-value">{qualityLevels.length ? currentQualityLabel : (sourceResolution || t("Original"))} ›</span>
               </button>}
               <button type="button" className="watch-popover-row" onClick={() => setSettingsTab("speed")}>
-                <span>Speed</span><span className="watch-popover-value">{playbackRate === 1 ? "Normal" : playbackRate + "x"} ›</span>
+                <span>{t("Speed")}</span><span className="watch-popover-value">{playbackRate === 1 ? t("Normal") : playbackRate + "x"} ›</span>
               </button>
               <button type="button" className="watch-popover-row" onClick={() => setSettingsTab("cc-style")}>
-                <span>Subtitle style</span><span className="watch-popover-value">{captionSize}% ›</span>
+                <span>{t("Subtitle style")}</span><span className="watch-popover-value">{captionSize}% ›</span>
               </button>
               <label className="watch-popover-toggle">
-                <span>Pause on word click</span>
+                <span>{t("Pause when selecting a word or phrase")}</span>
                 <input type="checkbox" checked={pauseOnWordClick} onChange={event => setPauseOnWordClick(event.target.checked)}/>
               </label>
             </>}
 
             {settingsTab === "audio" && <>
-              <button type="button" className="watch-popover-back" onClick={() => setSettingsTab("main")}>‹ Audio</button>
+              <button type="button" className="watch-popover-back" onClick={() => setSettingsTab("main")}>{t("‹ Audio")}</button>
               {audioOptions.map((track, index) => <button type="button" key={track.id} className="watch-popover-item" aria-pressed={audioIndex === index} onClick={() => {
                 changeAudio(index);
-                setSettingsTab("main");
-              }}>{track.label}</button>)}
+                setOpenMenu(null);
+              }}>{t(track.label)}</button>)}
             </>}
 
             {settingsTab === "subtitles" && <>
-              <button type="button" className="watch-popover-back" onClick={() => setSettingsTab("main")}>‹ Subtitles</button>
-              <button type="button" className="watch-popover-item" aria-pressed={!mainId} onClick={() => { selectMainSubtitle(null); setSettingsTab("main"); }}>Off</button>
+              <button type="button" className="watch-popover-back" onClick={() => setSettingsTab("main")}>{t("‹ Subtitles")}</button>
+              <button type="button" className="watch-popover-item" aria-pressed={!mainId} onClick={() => { selectMainSubtitle(null); setOpenMenu(null); }}>{t("Off")}</button>
               {subtitles.map(track => <button type="button" key={track.id} className="watch-popover-item" aria-pressed={track.id === mainId} onClick={() => {
                 selectMainSubtitle(track.id);
-                setSettingsTab("main");
-              }}>{track.label}</button>)}
+                setOpenMenu(null);
+              }}>{t(track.label)}</button>)}
             </>}
 
             {settingsTab === "translation" && <>
-              <button type="button" className="watch-popover-back" onClick={() => setSettingsTab("main")}>‹ Translation</button>
-              <button type="button" className="watch-popover-item" aria-pressed={!translationId} onClick={() => { setTranslationId(null); setSettingsTab("main"); }}>Off</button>
+              <button type="button" className="watch-popover-back" onClick={() => setSettingsTab("main")}>{t("‹ Translation")}</button>
+              <button type="button" className="watch-popover-item" aria-pressed={!translationId} onClick={() => { setTranslationId(null); setOpenMenu(null); }}>{t("Off")}</button>
               {subtitles.filter(track => track.id !== mainId).map(track => <button type="button" key={track.id} className="watch-popover-item" aria-pressed={track.id === translationId} onClick={() => {
                 setTranslationId(track.id);
-                setSettingsTab("main");
-              }}>{track.label}</button>)}
+                setOpenMenu(null);
+              }}>{t(track.label)}</button>)}
             </>}
 
             {settingsTab === "quality" && <>
-              <button type="button" className="watch-popover-back" onClick={() => setSettingsTab("main")}>‹ Quality</button>
-              <button type="button" className="watch-popover-item" aria-pressed={qualityIndex === -1} onClick={() => { changeQuality(-1); setSettingsTab("main"); }}>Auto</button>
+              <button type="button" className="watch-popover-back" onClick={() => setSettingsTab("main")}>{t("‹ Quality")}</button>
+              <button type="button" className="watch-popover-item" aria-pressed={qualityIndex === -1} onClick={() => { changeQuality(-1); setOpenMenu(null); }}>{t("Auto")}</button>
               {qualityLevels.map(level => <button type="button" key={level.index} className="watch-popover-item" aria-pressed={qualityIndex === level.index} onClick={() => {
                 changeQuality(level.index);
-                setSettingsTab("main");
+                setOpenMenu(null);
               }}>
                 {level.height}p{level.bitrate ? ` · ${Math.round(level.bitrate / 1000)} kbps` : ""}
               </button>)}
               {!qualityLevels.length && <button type="button" className="watch-popover-item" disabled>
-                {sourceResolution ? `Original · ${sourceResolution}` : "Original source"}
+                {sourceResolution ? `Original · ${sourceResolution}` : t("Original source")}
               </button>}
             </>}
 
             {settingsTab === "speed" && <>
-              <button type="button" className="watch-popover-back" onClick={() => setSettingsTab("main")}>‹ Speed</button>
+              <button type="button" className="watch-popover-back" onClick={() => setSettingsTab("main")}>{t("‹ Speed")}</button>
               {SPEED_OPTIONS.map(rate => <button type="button" key={rate} className="watch-popover-item" aria-pressed={playbackRate === rate} onClick={() => {
                 changeSpeed(rate);
-                setSettingsTab("main");
-              }}>{rate === 1 ? "Normal" : rate + "x"}</button>)}
+                setOpenMenu(null);
+              }}>{rate === 1 ? t("Normal") : rate + "x"}</button>)}
             </>}
 
             {settingsTab === "cc-style" && <>
-              <button type="button" className="watch-popover-back" onClick={() => setSettingsTab("main")}>‹ Subtitle style</button>
+              <button type="button" className="watch-popover-back" onClick={() => setSettingsTab("main")}>{t("‹ Subtitle style")}</button>
               <div className="watch-caption-settings">
-                <label htmlFor="watch-caption-size">Size <output>{captionSize}%</output></label>
+                <label htmlFor="watch-caption-size">{t("Size")} <output>{captionSize}%</output></label>
                 <input id="watch-caption-size" type="range" min="75" max="160" step="5" value={captionSize} onChange={event => setCaptionSize(Number(event.target.value))}/>
-                <label htmlFor="watch-caption-background">Background</label>
+                <label htmlFor="watch-caption-background">{t("Background")}</label>
                 <select id="watch-caption-background" value={captionBackground} onChange={event => setCaptionBackground(event.target.value)}>
-                  <option value="dark">Dark</option>
-                  <option value="black">Black</option>
-                  <option value="clear">Transparent</option>
+                  <option value="dark">{t("Dark")}</option>
+                  <option value="black">{t("Black")}</option>
+                  <option value="clear">{t("Transparent")}</option>
                 </select>
               </div>
             </>}
@@ -1036,7 +1135,7 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
             <input
               type="range"
               className="watch-timeline"
-              aria-label="Seek video"
+              aria-label={t("Seek video")}
               min="0"
               max={duration || 100}
               step="0.1"
@@ -1045,14 +1144,14 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
             />
             <div className="watch-controls-row">
               <div className="watch-controls-left">
-                <button type="button" className="watch-ctrl-btn" aria-label={playing ? "Pause" : "Play"} onClick={event => {
+                <button type="button" className="watch-ctrl-btn" aria-label={playing ? t("Pause") : t("Play")} onClick={event => {
                   event.currentTarget.blur();
                   togglePlay();
                 }}>
                   {playing ? <IconPause/> : <IconPlay/>}
                 </button>
                 <div className="watch-volume-group">
-                  <button type="button" className="watch-ctrl-btn" aria-label={muted ? "Unmute" : "Mute"} onClick={event => {
+                  <button type="button" className="watch-ctrl-btn" aria-label={muted ? t("Unmute") : t("Mute")} onClick={event => {
                     event.currentTarget.blur();
                     toggleMute();
                   }}>
@@ -1061,7 +1160,7 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
                   <input
                     type="range"
                     className="watch-volume-slider"
-                    aria-label="Volume"
+                    aria-label={t("Volume")}
                     min="0"
                     max="1"
                     step="0.05"
@@ -1076,10 +1175,11 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
                   type="button"
                   className={"watch-ctrl-btn watch-cc-btn" + (mainId ? " is-active" : "")}
                   aria-pressed={Boolean(mainId)}
-                  aria-label="Toggle subtitles (right-click for tracks)"
-                  title="Subtitles (left-click: on/off, right-click: track settings)"
+                  aria-label={t("Toggle subtitles (right-click for tracks)")}
+                  title={t("Subtitles (left-click: on/off, right-click: track settings)")}
                   onClick={event => {
                     event.currentTarget.blur();
+                    setOpenMenu(null);
                     toggleCaptions();
                   }}
                   onContextMenu={event => {
@@ -1093,8 +1193,8 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
                   type="button"
                   className={"watch-ctrl-btn" + (openMenu === "settings" ? " is-active" : "")}
                   aria-expanded={openMenu === "settings"}
-                  aria-label="Video settings"
-                  title="Settings"
+                  aria-label={t("Video settings")}
+                  title={t("Settings")}
                   onClick={event => {
                     event.currentTarget.blur();
                     setSettingsTab("main");
@@ -1106,8 +1206,8 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
                 <button
                   type="button"
                   className="watch-ctrl-btn"
-                  aria-label={isFullscreen ? "Exit fullscreen" : "Fullscreen"}
-                  title={isFullscreen ? "Exit fullscreen" : "Fullscreen"}
+                  aria-label={isFullscreen ? t("Exit fullscreen") : t("Fullscreen")}
+                  title={isFullscreen ? t("Exit fullscreen") : t("Fullscreen")}
                   onClick={event => {
                     event.currentTarget.blur();
                     toggleFullscreen();
@@ -1120,47 +1220,58 @@ export function Watch({route, collections, saved, onToggleFilm, onAddVideo, onSe
           </div>}
 
           {(!media || failed) && <div id="watch-source">
-            <p id="watch-source-status">{failed ? "This video could not be played. Try another file or link." : "No video has been added for this title."}</p>
-            <button type="button" id="watch-add" onClick={() => onAddVideo(film.title)}>Add a video</button>
+            <p id="watch-source-status">{failed ? t("This video could not be played. Try another file or link.") : t("No video has been added for this title.")}</p>
+            <button type="button" id="watch-add" onClick={() => onAddVideo(film.title)}>{t("Add a video")}</button>
           </div>}
         </div>
-        {resumePoint != null && <button type="button" id="watch-resume" onClick={continueWatching}>Continue from {formatTime(resumePoint)}</button>}
         {currentSubtitle && <div id="watch-subtitles">
-          <button type="button" id="watch-save-line" disabled={!text.trim()} onClick={() => openWordInspector(text.trim())}>Inspect current line</button>
-          <p className="watch-cue-hint">Click a word on the video to inspect it. Click the star to add it to your collection.</p>
+          <button type="button" id="watch-save-line" disabled={!text.trim()} onClick={() => openWordInspector(text.trim())}>{t("Inspect current line")}</button>
+          <p className="watch-cue-hint">{t("Click a word or drag across the subtitles to translate a phrase. Click the star to save it.")}</p>
         </div>}
-        {media?.warnings?.length > 0 && <ul className="watch-media-warnings" aria-label="Media processing notes">
+        {details?.description && <p className="film-synopsis">{details.description}</p>}
+        {media?.warnings?.length > 0 && <ul className="watch-media-warnings" aria-label={t("Media processing notes")}>
           {media.warnings.map((warning, index) => <li key={index}>{warning}</li>)}
         </ul>}
       </section>
       <aside className="watch-sidebar" aria-labelledby="watch-words-heading">
         <div className="watch-sidebar-heading">
-          <h2 id="watch-words-heading">Saved words</h2>
+          <h2 id="watch-words-heading">{t("Saved words")}</h2>
           <a href="#/collections" onClick={() => {
             const note = savedActiveNote || notes.at(-1);
             if (note) onSelectCollection(note.groupId);
-          }}>Collection <span aria-hidden="true">⟶</span></a>
+          }}>{t("Collection")} <span aria-hidden="true">⟶</span></a>
         </div>
         <div className="watch-notes">
-          <p id="watch-empty" hidden={notes.length > 0}>Saved words from this video will appear here.</p>
+          <p id="watch-empty" hidden={notes.length > 0}>{t("Saved words from this video will appear here.")}</p>
           <ul id="watch-words">{notes.map(note => <li key={note.id}>
-            <button type="button" className="watch-note-word" aria-pressed={savedActiveNote?.id === note.id} onClick={() => { setAiRetryKey(0); setActiveWord(note); }}>{note.word}</button>
-            <button type="button" className="watch-note-time" aria-label={`Go to ${formatTime(note.time)}`} onClick={() => {
+            <button type="button" className="watch-note-word" aria-expanded={activeWord?.id === note.id} onClick={() => {
+              setAiRetryKey(0);
+              setOpenMenu(null);
+              setAiState({loading: false, data: null, error: ""});
+              setActiveWord(activeWord?.id === note.id ? null : note);
+            }}>
+              <strong>{note.word.toLowerCase()} <small className="ipa">{note.transcription}</small></strong>
+              <span lang="ru">{note.translationTerm}</span>
+            </button>
+            <button type="button" className="watch-note-time" aria-label={t("Go to") + " " + formatTime(note.time)} onClick={() => {
+              setActiveWord(null);
               seekTo(note.time);
               playMedia();
             }}>{formatTime(note.time)}</button>
-            <button type="button" aria-label={"Remove " + note.word} onClick={() => onRemove(note.id)}>×</button>
+            <button type="button" aria-label={t("Remove") + " " + note.word} onClick={() => {
+              if (savedActiveNote?.id === note.id) setActiveWord(null);
+              onRemove(note.id);
+            }}>×</button>
+            {activeWord?.id === note.id && <div className="note-detail">
+              {aiState.loading && <p role="status">{t("Analyzing context…")}</p>}
+              {aiState.error && <button type="button" onClick={() => setAiRetryKey(value => value + 1)}>{t("Retry")}</button>}
+              <h3>{t("Context")}</h3>
+              <p><ContextText text={note.context} term={note.word}/></p>
+              {translated && <p lang="ru"><ContextText text={translated} term={term}/></p>}
+              {examples && <><h3>{t("Examples")}</h3><p className="examples"><ContextText text={examples} term={note.word}/></p></>}
+            </div>}
           </li>)}</ul>
-          {savedActiveNote && <div id="watch-context">
-            <h3>Context</h3>
-            <p id="watch-context-text">{savedActiveNote.context}</p>
-            {savedActiveNote.translation && showRussian && <p id="watch-translation" lang="ru">{savedActiveNote.translation}</p>}
-          </div>}
-          <details id="watch-options" hidden={!translationId && !notes.some(note => note.translation)}>
-            <summary>Translation options</summary>
-            <label><input type="checkbox" id="watch-show-russian" checked={showRussian} onChange={event => setShowRussian(event.target.checked)}/> Show translation</label>
-          </details>
-          <button type="button" id="watch-collect" aria-pressed={saved} onClick={onToggleFilm}>{saved ? "Remove from collection" : "Save to collection"}</button>
+          <button type="button" id="watch-collect" aria-pressed={saved} onClick={onToggleFilm}>{saved ? t("Remove from collection") : t("Save to collection")}</button>
         </div>
       </aside>
     </div>

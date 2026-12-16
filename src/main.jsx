@@ -1,15 +1,39 @@
+import {t, setLanguage} from "./i18n.js";
 import React, {useEffect, useRef, useState} from "react";
 import {createRoot} from "react-dom/client";
-import {asset, createUpload, createUploadSession, deleteUpload, getWatchRoute, listPendingUploads, listUploads, resumeUpload, watchLink} from "./media.js";
-import {Catalog, Home, Uploads} from "./pages.jsx";
+import {asset, createUpload, createUploadSession, deleteUpload, getWatchRoute, listLibrary, savePlacement, saveFolder, deleteFolderById, resumeUpload, watchLink} from "./media.js";
+import {Catalog, Home, Uploads, MoveVideo} from "./pages.jsx";
 import {Collections, saveWord} from "./collections.jsx";
 import {useCollections} from "./collection-storage.js";
 import {useCatalog, useSavedVideos} from "./catalog-storage.js";
 import {AuthPage, useAccount} from "./auth.jsx";
-import {Watch} from "./watch.jsx";
 import {Profile, useProfile} from "./profile.jsx";
-import {folderPath, MAX_UPLOAD_FOLDER_DEPTH, removeUploadFolder} from "./upload-folders.js";
+import {folderPath, removeUploadFolder} from "./upload-folders.js";
+import {Playback, usePlayback} from "./playback.js";
+import "@fontsource-variable/alumni-sans-sc";
 import "./profile-collections.css";
+import "./interface.css";
+import "./practice.css";
+import "./folders.css";
+import {LibrarySearch} from "./LibrarySearch.jsx";
+import "./navigation.css";
+
+const Watch = React.lazy(() => import("./watch.jsx").then(module => ({default: module.Watch})));
+
+function Status({message, retry}) {
+  return <p className="service-status" role="status">{t(message)}
+    {retry && <button type="button" onClick={retry}>{t("Retry")}</button>}
+  </p>;
+}
+
+class PageBoundary extends React.Component {
+  state = {failed: false};
+  static getDerivedStateFromError() { return {failed: true}; }
+  render() {
+    if (this.state.failed) return <Status message="Could not open the page." retry={() => location.reload()}/>;
+    return this.props.children;
+  }
+}
 
 const tabs = [["#home", "Home"], ["#/catalog", "Catalog"], ["#/uploads", "My uploads"], ["#/collections", "Collections"]];
 
@@ -29,7 +53,7 @@ function Dialog({content, onClose}) {
     event.preventDefault();
     onClose();
   }}>
-    <button type="button" id="close" aria-label="Close" onClick={onClose}>×</button>
+    <button type="button" id="close" aria-label={t("Close")} onClick={onClose}>×</button>
     <h2 id="panel-title">{content?.title}</h2><div id="panel">{content?.body}</div>
   </dialog>;
 }
@@ -45,7 +69,7 @@ function ConfirmVideoRemoval({title, message, onRemove, onClose}) {
       await onRemove();
       onClose();
     } catch (problem) {
-      setError(problem.message || "Could not delete the video. Try again.");
+      setError(t(problem.message) || t("Could not delete the video. Try again."));
       setBusy(false);
     }
   }
@@ -54,58 +78,72 @@ function ConfirmVideoRemoval({title, message, onRemove, onClose}) {
     <p>{message}</p>
     {error && <p role="alert">{error}</p>}
     <div>
-      <button type="button" disabled={busy} onClick={onClose}>Cancel</button>
-      <button type="button" disabled={busy} onClick={confirm}>{busy ? "Deleting…" : title}</button>
+      <button type="button" disabled={busy} onClick={onClose}>{t("Cancel")}</button>
+      <button type="button" disabled={busy} onClick={confirm}>{busy ? t("Deleting…") : title}</button>
     </div>
   </div>;
 }
 
-function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdateProfile}) {
-  const [{uploads, folders: uploadFolders}, setUploadLibrary] = useState({uploads: [], folders: []});
+function Workspace({preferences, change, hash, mode, account, onSubmitAccount, onSignOut, onUpdateProfile}) {
+  const [{uploads, folders: uploadFolders, series, local}, setUploadLibrary] = useState({uploads: [], folders: [], series: []});
   const canManage = Boolean(account);
-  const profileOpen = hash === "#/profile";
+  const [profileOpen, setProfileOpen] = useState(hash === "#/profile");
   const {profile, update: updateProfile} = useProfile(account, onUpdateProfile);
-  const {catalog, editable: catalogEditable, removeFilm} = useCatalog();
+  const playback = usePlayback(account);
+  const {catalog: publicCatalog, editable: catalogEditable, status: catalogStatus, retryCatalog, refresh, removeFilm} = useCatalog(preferences.language);
+  const catalog = React.useMemo(() => {
+    const preferences = new Map(series.map(item => [item.id, item]));
+    const examples = publicCatalog.examples.filter(item => !preferences.get(item.id)?.hidden)
+      .map(item => ({...item, folderId: preferences.get(item.id)?.folderId ?? null}));
+    return {...publicCatalog, examples};
+  }, [publicCatalog, series]);
   const {savedFilms, isSaved, toggleFilm, bookmarkFailed} = useSavedVideos(catalog, uploads, canManage);
   const {collections, setCollections, failed, retry} = useCollections(account?.development === true, canManage);
   const [activeCollection, setActiveCollection] = useState("favorites");
   const [dialog, setDialog] = useState(null);
   const [uploadRequest, setUploadRequest] = useState(null);
   const [uploadTasks, setUploadTasks] = useState([]);
+  const [libraryStatus, setLibraryStatus] = useState(canManage ? "loading" : "ready");
+  const [libraryAttempt, setLibraryAttempt] = useState(0);
+  const transfers = useRef(new Map());
+  const movedFolders = useRef(new Map());
   const [catalogSearch, setCatalogSearch] = useState("");
-  const [searchOpen, setSearchOpen] = useState(false);
   const [activeFolderId, setActiveFolderId] = useState(null);
   const [sectionWatch, setSectionWatch] = useState({"#/catalog": null, "#/uploads": null});
   const content = useRef(null);
-  const searchField = useRef(null);
-  const searchButton = useRef(null);
-  const watch = getWatchRoute(hash, uploads, catalog);
+  const watchRequested = hash.startsWith("#/watch/");
+  const watch = watchRequested && (hash.startsWith("#/watch/uploads/") || catalogStatus !== "loading")
+    ? getWatchRoute(hash, uploads, catalog) : null;
+  const watchLoading = libraryStatus === "loading" || catalogStatus === "loading";
   const active = tabs.find(([route]) => route === (watch?.back || hash)) || tabs[0];
   const guestSection = !canManage && !mode && (hash === "#/uploads" || hash === "#/collections");
-  const homeOpen = !mode && !watch && !profileOpen && active[0] === "#home";
+  const homeOpen = !mode && !watchRequested && active[0] === "#home";
 
   useEffect(() => {
-    let active = true;
-    if (!canManage) {
-      setUploadLibrary({uploads: [], folders: []});
-      return () => { active = false; };
-    }
-    Promise.all([listUploads(), listPendingUploads()]).then(([uploads, pending]) => {
-      if (!active) return;
-      setUploadLibrary(current => ({...current, uploads}));
+    if (!canManage) return;
+    const controller = new AbortController();
+    setLibraryStatus("loading");
+    listLibrary(AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]), account.development).then(({pending, ...library}) => {
+      if (controller.signal.aborted) return;
+      setUploadLibrary(library);
       const tasks = pending.map(item => ({
         ...item, totalBytes: item.total_bytes || 0, uploadedBytes: item.uploaded_bytes || 0,
         processingProgress: item.processing_progress ?? 0, processingStage: item.processing_stage || null,
-        source: null, folderId: null, phase: item.status,
+        source: null, folderId: item.folderId ?? null, phase: item.status,
         status: item.status === "uploading" ? "paused" : item.status,
         needsFile: item.status === "uploading",
-        error: item.status === "uploading" ? "Choose the same file to continue this interrupted upload." : item.error || ""
+        error: item.status === "uploading" ? t("Choose the same file to continue this interrupted upload.") : item.error || ""
       }));
       setUploadTasks(tasks);
+      setLibraryStatus("ready");
       for (const task of tasks.filter(item => item.status === "processing")) void runUploadTask(task);
-    }).catch(() => {});
-    return () => { active = false; };
-  }, [canManage]);
+    }).catch(() => { if (!controller.signal.aborted) setLibraryStatus("failed"); });
+    return () => controller.abort();
+  }, [canManage, libraryAttempt]);
+  useEffect(() => () => {
+    for (const controller of transfers.current.values()) controller.abort();
+    transfers.current.clear();
+  }, []);
   useEffect(() => { setDialog(null); }, [hash]);
   useEffect(() => {
     if (watch?.back && (watch.back === "#/catalog" || watch.back === "#/uploads")) {
@@ -113,15 +151,15 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
     }
   }, [hash, watch?.back]);
   useEffect(() => {
-    const pageTitle = mode ? (mode === "register" ? "Create an account" : "Sign in")
-      : profileOpen ? "Profile" : watch?.film.title || active[1];
-    document.title = homeOpen ? "RE:CUE — English through film" : pageTitle + " — RE:CUE";
+    const pageTitle = mode ? (mode === "register" ? t("Create an account") : t("Sign in"))
+      : watch?.film.title || active[1];
+    document.title = homeOpen ? "RE:CUE — English through film" : t(pageTitle) + " — RE:CUE";
     content.current.scrollTop = 0;
-  }, [hash, active, watch?.film.title, mode, profileOpen, homeOpen]);
+  }, [hash, active, watch?.film.title, mode, homeOpen, preferences.language]);
 
   useEffect(() => {
-    if (searchOpen) searchField.current.focus();
-  }, [searchOpen]);
+    setProfileOpen(hash === "#/profile");
+  }, [hash]);
 
   function requireRegistration(event) {
     if (!event.target.closest("button, a, summary")) return;
@@ -132,7 +170,7 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
 
   async function addUpload(details, folderId = null) {
     if (!canManage) return;
-    const upload = await createUpload(details);
+    const upload = await createUpload({...details, folderId});
     const item = {...upload, folderId};
     setUploadLibrary(library => ({
       ...library,
@@ -146,7 +184,9 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
   }
 
   async function runUploadTask(task) {
+    if (transfers.current.has(task.id) || task.needsFile) return;
     const controller = new AbortController();
+    transfers.current.set(task.id, controller);
     updateUploadTask(task.id, {
       controller,
       status: task.status === "processing" ? "processing" : "uploading",
@@ -157,7 +197,10 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
         ...progress,
         status: progress.phase === "processing" ? "processing" : "uploading"
       }), controller.signal);
-      const item = {...media, folderId: task.folderId};
+      if (controller.signal.aborted) return;
+      let folderId = task.folderId;
+      while (movedFolders.current.has(folderId)) folderId = movedFolders.current.get(folderId);
+      const item = {...media, folderId};
       setUploadLibrary(library => ({
         ...library,
         uploads: [...library.uploads.filter(existing => existing.id !== item.id), item]
@@ -166,12 +209,14 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
     } catch (error) {
       if (error.name === "AbortError") updateUploadTask(task.id, {status: "paused", controller: null});
       else updateUploadTask(task.id, {status: "failed", controller: null, error: error.message || "Не удалось загрузить видео."});
+    } finally {
+      transfers.current.delete(task.id);
     }
   }
 
   async function startBackgroundUpload(details, folderId = null) {
     if (!canManage || typeof details.source === "string") return addUpload(details, folderId);
-    const session = await createUploadSession(details);
+    const session = await createUploadSession({...details, folderId});
     const task = {
       id: session.id, title: details.title, source: details.source, folderId,
       uploadedBytes: 0, totalBytes: details.source.size,
@@ -208,22 +253,25 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
     }
   }
 
-  function createFolder(details, parentId) {
+  async function createFolder(details, parentId) {
     if (!canManage) return;
-    const folder = {...details, id: crypto.randomUUID(), parentId};
-    setUploadLibrary(library => {
-      const parents = folderPath(library.folders, parentId);
-      if ((parentId && !parents.length) || parents.length >= MAX_UPLOAD_FOLDER_DEPTH) return library;
-      if (library.folders.some(item => item.parentId === parentId && item.name.toLowerCase() === folder.name.toLowerCase())) return library;
-      return {...library, folders: [...library.folders, folder]};
-    });
+    const {id} = await saveFolder({...details, parentId});
+    const folder = {...details, id, parentId};
+    setUploadLibrary(library => ({...library, folders: [...library.folders, folder]}));
+    return folder;
   }
 
   function deleteFolder(folder) {
-    if (folderPath(uploadFolders, activeFolderId).some(item => item.id === folder.id)) {
-      setActiveFolderId(folder.parentId);
-    }
-    setUploadLibrary(library => removeUploadFolder(library, folder));
+    confirmVideoRemoval(t("Delete folder"), t("Delete “") + folder.name +
+      t("” and its subfolders? Any videos inside will move to the parent folder."), async () => {
+      const removed = uploadFolders.filter(item => folderPath(uploadFolders, item.id).some(parent => parent.id === folder.id));
+      await deleteFolderById(folder.id, folder.parentId, new Set(removed.map(item => item.id)), local);
+      for (const item of removed) movedFolders.current.set(item.id, folder.parentId);
+      if (movedFolders.current.has(activeFolderId)) setActiveFolderId(folder.parentId);
+      setUploadLibrary(library => removeUploadFolder(library, folder));
+      setUploadTasks(tasks => tasks.map(task => movedFolders.current.has(task.folderId)
+        ? {...task, folderId: folder.parentId} : task));
+    });
   }
 
   function confirmVideoRemoval(title, message, onRemove) {
@@ -235,13 +283,41 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
     setDialog(confirmation);
   }
 
+  async function placeVideo(film, folderId, hidden = false) {
+    const shared = film.type === "series" || Boolean(film.seasons);
+    await savePlacement(shared ? "series" : "upload", film.id, folderId, hidden, local);
+    setUploadLibrary(library => shared ? {
+      ...library, series: [...library.series.filter(item => item.id !== film.id), {id: film.id, folderId, hidden}]
+    } : {
+      ...library, uploads: library.uploads.map(item => item.id === film.id ? {...item, folderId} : item)
+    });
+  }
+
+  function moveVideo(film) {
+    const close = () => setDialog(current => current === dialogContent ? null : current);
+    const dialogContent = {
+      title: t("Move to folder"),
+      body: <MoveVideo film={film} folders={uploadFolders} onCreate={createFolder} onCancel={close}
+        onMove={async id => { await placeVideo(film, id); close(); }}/>
+    };
+    setDialog(dialogContent);
+  }
+
   function confirmUploadRemoval(film) {
     if (!canManage) return;
     const upload = uploads.find(item => item.id === film.id);
-    if (!upload) return;
-    confirmVideoRemoval("Delete video", "Delete “" + upload.title + "” from My uploads?", async () => {
+    if (!upload) {
+      confirmVideoRemoval(t("Remove from My uploads"), t("Remove “") + film.title +
+        t("” from your uploads? Other users will still see it."), async () => {
+        await placeVideo(film, null, true);
+        setSectionWatch(current => current["#/uploads"] === watchLink(film) ? {...current, "#/uploads": null} : current);
+      });
+      return;
+    }
+    confirmVideoRemoval(t("Delete video"), t("Delete “") + upload.title + t("” from My uploads?"), async () => {
       await deleteUpload(upload.id);
-      if (isSaved(upload)) toggleFilm(upload);
+      // PostgreSQL cascades bookmark and playback deletion.
+      setSectionWatch(current => current["#/uploads"] === watchLink(upload) ? {...current, "#/uploads": null} : current);
       setUploadLibrary(library => ({...library, uploads: library.uploads.filter(item => item.id !== upload.id)}));
       for (const url of [upload.url, ...(upload.subtitles || []).map(track => track.url)]) {
         if (url?.startsWith("blob:")) URL.revokeObjectURL(url);
@@ -251,8 +327,11 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
 
   function confirmCatalogRemoval(film) {
     if (account?.role !== "admin") return;
-    confirmVideoRemoval("Delete from catalog", `Remove “${film.title}” from the catalog for everyone?`,
-      () => removeFilm(film.image));
+    confirmVideoRemoval(t("Delete from catalog"), t("Remove “") + film.title + t("” from the catalog for everyone?"),
+      async () => {
+        await removeFilm(film.image);
+        setSectionWatch(current => current["#/catalog"] === watchLink(film) ? {...current, "#/catalog": null} : current);
+      });
   }
 
   function leaveWatch(section) {
@@ -265,26 +344,24 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
     location.hash = "#/uploads";
   }
 
-  function closeSearch() {
-    setSearchOpen(false);
-    setCatalogSearch("");
-    searchButton.current.focus();
+  function closeProfile() {
+    setProfileOpen(false);
+    if (location.hash === "#/profile") location.hash = "#home";
   }
 
-  function findFilms(event) {
-    event.preventDefault();
-    if (!searchOpen) return setSearchOpen(true);
-    if (!catalogSearch.trim()) return closeSearch();
-    location.hash = "#/catalog";
+  function openSearchFolder(folderId) {
+    setActiveFolderId(folderId ?? null);
+    content.current.scrollTop = 0;
+    leaveWatch("#/uploads");
   }
 
   const activeUploadCount = uploadTasks.filter(task => task.status === "uploading" || task.status === "processing").length;
 
-  return <div className="workspace">
+  return <Playback.Provider value={playback}><div className="workspace">
     <header className={mode ? "account-header" : undefined}>
       <a className="brand" href="#home"><img src={asset("white-flower-transparent.png")} alt=""/>RE:CUE</a>
-      <nav aria-label="Main navigation">{tabs.map(([route, label]) => {
-        const isCurrent = !mode && !profileOpen && active[0] === route;
+      <nav aria-label={t("Main navigation")}>{tabs.map(([route, label]) => {
+        const isCurrent = !mode && active[0] === route;
         const remembered = (route === "#/catalog" || route === "#/uploads") ? sectionWatch[route] : null;
         const targetHref = !isCurrent && remembered ? remembered : route;
         return <a key={route} href={targetHref} aria-current={isCurrent ? "page" : undefined} onClick={event => {
@@ -293,70 +370,97 @@ function Workspace({hash, mode, account, onSubmitAccount, onSignOut, onUpdatePro
             leaveWatch(route);
           }
         }}>
-          {label}{route === "#/uploads" && activeUploadCount > 0 ? ` (${activeUploadCount})` : ""}
+          {t(label)}{route === "#/uploads" && activeUploadCount > 0 ? ` (${activeUploadCount})` : ""}
         </a>;
       })}</nav>
       <div className="tools">
-        <form className="header-search" role="search" onSubmit={findFilms} onKeyDown={event => {
-          if (event.key === "Escape" && searchOpen) {
-            event.preventDefault();
-            closeSearch();
-          }
-        }}>
-          <input ref={searchField} id="header-search-input" type="search" aria-label="Search films by title or genre"
-            placeholder="Search films" autoComplete="off" hidden={!searchOpen}
-            value={catalogSearch} onChange={event => setCatalogSearch(event.target.value)}/>
-          <button ref={searchButton} id="find" type="submit" aria-label="Search films"
-            aria-expanded={searchOpen} aria-controls="header-search-input"><i className="lens" aria-hidden="true"/></button>
-        </form>
+        <LibrarySearch catalog={catalog} uploads={canManage ? uploads : null} folders={uploadFolders}
+          tasks={uploadTasks} onFolder={openSearchFolder} query={catalogSearch} onQuery={setCatalogSearch}
+          loading={catalogStatus === "loading" || libraryStatus === "loading"}/>
         {!canManage
-          ? <a className="guest-auth-link" href="#/login" aria-current={mode === "login" ? "page" : undefined}>Sign in</a>
-          : <a className="profile-link" aria-label="Profile" href="#/profile" aria-current={profileOpen ? "page" : undefined}>
+          ? <a className="guest-auth-link" href="#/login" aria-current={mode === "login" ? "page" : undefined}>{t("Sign in")}</a>
+          : <button type="button" className="profile-link" aria-label={t("Profile")} aria-haspopup="dialog"
+              aria-expanded={profileOpen} onClick={() => setProfileOpen(true)}>
             <img src={asset("profile-circle.png")} alt=""/>
-          </a>}
+          </button>}
       </div>
     </header>
-    <div id="page-content" className={mode ? "account-content" : undefined} role="region" aria-label="Page content" tabIndex={0} ref={content}
+    <div id="page-content" className={mode ? "account-content" : undefined} role="region" aria-label={t("Page content")} tabIndex={0} ref={content}
       onClickCapture={guestSection ? requireRegistration : undefined}>
+      {catalogStatus === "failed" && !mode && <Status message="Catalog unavailable. Showing bundled titles." retry={retryCatalog}/>}
+      {libraryStatus === "failed" && <Status message="Could not load uploads." retry={() => setLibraryAttempt(n => n + 1)}/>}
       {failed && !mode && (watch || active[0] === "#/collections") && <p role="status">
-        Could not sync collections. <button type="button" onClick={retry}>Retry</button>
+        {t("Could not sync collections.")} <button type="button" onClick={retry}>{t("Retry")}</button>
       </p>}
-      {bookmarkFailed && watch && <p role="status">Could not save the film. Try again.</p>}
-      <Home catalog={catalog} hidden={!homeOpen} onUpload={canManage ? async details => {
+      {bookmarkFailed && watch && <p role="status">{t("Could not save the film. Try again.")}</p>}
+      {playback.failed && <p role="status">{t("Playback saved on this device. Database sync unavailable.")}</p>}
+      <Home uploads={uploads} preferred={profile.englishLevel} catalog={catalog} hidden={!homeOpen} onUpload={canManage && libraryStatus === "ready" ? async details => {
         await startBackgroundUpload(details);
         location.hash = "#/uploads";
       } : undefined}/>
       <Catalog catalog={catalog} canWatch={canManage} onDelete={account?.role === "admin" && catalogEditable ? confirmCatalogRemoval : undefined}
         hidden={Boolean(mode || watch) || active[0] !== "#/catalog"} query={catalogSearch}/>
       {mode ? <AuthPage key={mode} mode={mode} onSubmit={onSubmitAccount}/>
-        : profileOpen ? <Profile account={account} profile={profile} update={updateProfile} onSignOut={onSignOut}
-        collections={collections} uploads={uploads}/>
-        : watch ? <Watch key={hash} route={watch} collections={collections} saved={isSaved(watch.film)}
+        : watchRequested && !watch ? <Status message={watchLoading ? "Loading…" : "Video unavailable."}/>
+        : watch ? <React.Suspense fallback={<Status message="Loading…"/>}><Watch preferences={preferences} change={change} profile={profile} key={hash} route={watch} collections={collections} saved={isSaved(watch.film)}
         onToggleFilm={() => toggleFilm(watch.film)} onAddVideo={requestUpload} onSelectCollection={setActiveCollection}
         onBack={leaveWatch}
         onSave={(film, sourceId, word) => setCollections(state => saveWord(state, film, sourceId, word))}
+        onEnrich={(id, data, pendingCaption) => setCollections(state => ({...state, words: state.words.map(word =>
+          word.id === id ? {...word, transcription: word.transcription || data.transcription || "", examples: word.examples || data.example || "",
+            translationTerm: word.translationTerm || data.translation?.slice(0, 160) || "",
+            translation: !word.translation || word.translation === pendingCaption
+              ? data.context_translation || word.translation || "" : word.translation} : word)}))}
         onMoveWord={(id, groupId) => setCollections(state => ({
           ...state,
           words: state.words.map(word => word.id === id ? {...word, groupId} : word)
         }))}
-        onRemove={id => setCollections(state => ({...state, words: state.words.filter(word => word.id !== id)}))}/>
+        onRemove={id => setCollections(state => ({...state, words: state.words.filter(word => word.id !== id)}))}/></React.Suspense>
         : active[0] === "#home" || active[0] === "#/catalog" ? null
+        : active[0] === "#/uploads" && libraryStatus !== "ready" ? (libraryStatus === "loading" && <Status message="Loading…"/>)
         : active[0] === "#/uploads" ? <Uploads catalog={catalog} uploads={uploads} tasks={uploadTasks} request={uploadRequest} guest={!canManage}
           onRequestHandled={() => setUploadRequest(null)} onUpload={startBackgroundUpload} onPauseUpload={pauseUploadTask}
           onResumeUpload={resumeUploadTask} onChooseUpload={chooseUploadSource} onCancelUpload={cancelUploadTask} onRetryUpload={resumeUploadTask}
-          onDeleteUpload={confirmUploadRemoval} folders={uploadFolders}
-          activeFolderId={activeFolderId} onOpenFolder={setActiveFolderId} onDialog={setDialog}
+          onDeleteUpload={confirmUploadRemoval} onMoveUpload={moveVideo} folders={uploadFolders}
+          activeFolderId={activeFolderId} onOpenFolder={setActiveFolderId}
           onCreateFolder={createFolder} onDeleteFolder={deleteFolder}/>
         : <Collections collections={collections} setCollections={setCollections} activeId={activeCollection}
           onSelect={setActiveCollection} savedFilms={savedFilms} uploads={uploads} catalog={catalog} onDialog={setDialog}/>}
     </div>
+    {profileOpen && canManage && <Profile onClose={closeProfile} preferences={preferences} change={change} account={account} profile={profile} update={updateProfile} onSignOut={onSignOut}
+        collections={collections} uploads={uploads} catalog={catalog} refresh={refresh} editable={catalogEditable} onDelete={confirmCatalogRemoval}/>}
     <Dialog content={dialog} onClose={() => setDialog(null)}/>
-  </div>;
+  </div></Playback.Provider>;
 }
 
 function App() {
+  const [preferences, setPreferences] = useState(() => {
+    const defaults = {theme: "dark", language: "en", size: 100, background: "dark", pauseOnWordClick: true};
+    let next = defaults;
+    try { next = {...defaults, ...JSON.parse(localStorage.getItem("recue-caption-style-v1"))}; } catch {}
+    setLanguage(next.language);
+    return next;
+  });
+  function change(changes) {
+    const next = {...preferences, ...changes};
+    setLanguage(next.language);
+    setPreferences(next);
+    try { localStorage.setItem("recue-caption-style-v1", JSON.stringify(next)); } catch {}
+  }
+
+  React.useLayoutEffect(() => {
+    const scheme = matchMedia("(prefers-color-scheme: light)");
+    const apply = () => {
+      document.documentElement.lang = preferences.language;
+      document.documentElement.dataset.theme = preferences.theme === "system"
+        ? (scheme.matches ? "light" : "dark") : preferences.theme;
+    };
+    apply();
+    scheme.addEventListener("change", apply);
+    return () => scheme.removeEventListener("change", apply);
+  }, [preferences]);
   const [hash, setHash] = useState(() => location.hash);
-  const {account, submitAccount, signOut, updateAccount} = useAccount();
+  const {account, submitAccount, signOut, updateAccount, sessionFailed, retrySession} = useAccount();
   useEffect(() => {
     const update = () => setHash(location.hash);
     window.addEventListener("hashchange", update);
@@ -371,9 +475,11 @@ function App() {
 
   const route = needsSignIn ? "#/login" : hash;
   const mode = route === "#/register" ? "register" : route === "#/login" ? "login" : null;
-  if (account === undefined && !mode) return null;
-  return <Workspace key={account?.id ?? "guest"} hash={route} mode={mode} account={account}
+  if (account === undefined && !mode) return sessionFailed
+    ? <Status message="Account service unavailable." retry={retrySession}/>
+    : <Status message="Loading…"/>;
+  return <Workspace preferences={preferences} change={change} key={account?.id ?? "guest"} hash={route} mode={mode} account={account}
     onSubmitAccount={submitAccount} onSignOut={signOut} onUpdateProfile={updateAccount}/>;
 }
 
-createRoot(document.getElementById("root")).render(<App/>);
+createRoot(document.getElementById("root")).render(<PageBoundary><App/></PageBoundary>);

@@ -2,17 +2,21 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
 import shutil
 import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
+from psycopg.types.json import Jsonb
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from ..auth import account_for, authenticated_profile, browser_id, private_session, same_origin, valid_dev_session
@@ -20,6 +24,7 @@ from .processing import (
     MAX_SUBTITLE_BYTES, MAX_UPLOAD_BYTES, MEDIA_ROOT, VIDEO_EXTENSIONS,
     MediaProcessingCancelled, MediaProcessingError, normalize_sidecar, process_upload,
 )
+from .folders import Folder, Placement, add_folder, delete_folder, list_folders, list_series, require_folder, set_placement
 from .youtube import extract_youtube_id, import_youtube_video
 
 router = APIRouter(prefix="/api/uploads", tags=["uploads"])
@@ -32,7 +37,10 @@ CHUNK_BYTES = 8 * 1024 * 1024
 _LOCKS_GUARD = threading.Lock()
 _UPLOAD_LOCKS: dict[str, threading.Lock] = {}
 _JOBS_LOCK = threading.Lock()
+_WORKERS = max(1, int(os.getenv("RECUE_MEDIA_WORKERS", "1")))
 _ACTIVE_JOBS: dict[str, tuple[threading.Thread, threading.Event]] = {}
+_WAITING: dict[str, object] = {}
+logger = logging.getLogger(__name__)
 
 
 def _upload_lock(upload_id: str) -> threading.Lock:
@@ -143,7 +151,7 @@ def _public_manifest(manifest: dict) -> dict:
         key: manifest[key] for key in (
             "id", "title", "status", "url", "hls", "poster", "audio", "subtitles", "warnings", "duration",
             "wordSourceId", "error", "uploaded_bytes", "total_bytes", "source_name", "original_filename",
-            "processing_progress", "processing_stage", "created_at", "youtube_id", "source_type",
+            "processing_progress", "processing_stage", "created_at", "catalog_slug", "youtube_id", "source_type",
         ) if key in manifest
     }
 
@@ -179,8 +187,8 @@ def _set_database_status(database, manifest: dict, status: str, duration: float 
     file_url = "/api/uploads/" + manifest["id"] + "/files/master.m3u8" if status == "ready" else None
     with database.connection() as connection:
         connection.execute(
-            "UPDATE videos SET processing_status = %s, duration_ms = %s, file_url = %s WHERE id = %s AND owner_id = %s",
-            (status, round(duration * 1000) if duration else None, file_url, video_id, int(manifest["owner_key"])),
+            "UPDATE videos SET processing_status = %s, duration_ms = %s, file_url = %s WHERE id = %s AND owner_id = %s AND source_key = %s",
+            (status, round(duration * 1000) if duration else None, file_url, video_id, int(manifest["owner_key"]), manifest["id"]),
         )
 
 
@@ -212,7 +220,7 @@ def _process_in_background(upload_id: str, database, cancel_event: threading.Eve
     try:
         with _upload_lock(upload_id):
             manifest = _read_manifest_raw(upload_dir / "meta.json")
-        if manifest is None or cancel_event.is_set():
+        if manifest is None or manifest.get("status") != "processing" or cancel_event.is_set():
             return
         result = process_upload(
             upload_dir,
@@ -231,11 +239,6 @@ def _process_in_background(upload_id: str, database, cancel_event: threading.Eve
         if manifest is None or cancel_event.is_set():
             return
         manifest.update(status="failed", error=str(error)[:500])
-    finally:
-        with _JOBS_LOCK:
-            current = _ACTIVE_JOBS.get(upload_id)
-            if current and current[1] is cancel_event:
-                _ACTIVE_JOBS.pop(upload_id, None)
 
     if cancel_event.is_set() or not upload_dir.exists():
         return
@@ -246,49 +249,73 @@ def _process_in_background(upload_id: str, database, cancel_event: threading.Eve
     try:
         _set_database_status(database, manifest, manifest["status"], manifest.get("duration"))
     except Exception:
-        # The media files remain available; status is still recoverable from its manifest.
-        pass
+        logger.exception("Could not update video processing status for %s", upload_id)
 
 
-def _start_background_processing(upload_id: str, database) -> None:
-    with _JOBS_LOCK:
-        existing = _ACTIVE_JOBS.get(upload_id)
-        if existing and existing[0].is_alive() and not existing[1].is_set():
-            return
+def _run_job(upload_id: str, database, cancel_event: threading.Event) -> None:
+    try:
+        _process_in_background(upload_id, database, cancel_event)
+    finally:
+        # Keep the slot until the final manifest and database status have been written.
+        with _JOBS_LOCK:
+            _ACTIVE_JOBS.pop(upload_id, None)
+            _dispatch_locked()
+
+
+def _dispatch_locked() -> None:
+    while _WAITING and len(_ACTIVE_JOBS) < _WORKERS:
+        upload_id = next(iter(_WAITING))
+        database = _WAITING.pop(upload_id)
         cancel_event = threading.Event()
         worker = threading.Thread(
-            target=_process_in_background,
-            args=(upload_id, database, cancel_event),
-            name=f"recue-media-{upload_id[:8]}",
-            daemon=True,
+            target=_run_job, args=(upload_id, database, cancel_event),
+            name=f"recue-media-{upload_id[:8]}", daemon=True,
         )
         _ACTIVE_JOBS[upload_id] = (worker, cancel_event)
         worker.start()
 
 
+def _start_background_processing(upload_id: str, database) -> None:
+    with _JOBS_LOCK:
+        if upload_id not in _ACTIVE_JOBS:
+            _WAITING[upload_id] = database
+            _dispatch_locked()
+
+
 def _cancel_background_processing(upload_id: str) -> None:
     with _JOBS_LOCK:
+        _WAITING.pop(upload_id, None)
         entry = _ACTIVE_JOBS.get(upload_id)
-    if not entry:
-        return
-    worker, cancel_event = entry
-    cancel_event.set()
-    worker.join(timeout=8.0)
+    if entry:
+        worker, cancel_event = entry
+        cancel_event.set()
+        worker.join(timeout=8.0)
 
 
 def _ensure_processing_running(upload_id: str, directory: Path, manifest: dict, database) -> None:
-    if manifest.get("status") != "processing":
-        return
-    with _JOBS_LOCK:
-        entry = _ACTIVE_JOBS.get(upload_id)
-        if entry and entry[0].is_alive() and not entry[1].is_set():
-            return
-    source = directory / manifest.get("source_name", "")
-    if source.is_file():
+    if manifest.get("status") == "uploading":
+        # A restart can occur after appending the last bytes but before updating meta.json.
+        with _upload_lock(upload_id):
+            current = _read_manifest_raw(directory / "meta.json")
+            if current is None:
+                return
+            manifest.update(current)
+            if current.get("status") == "uploading":
+                source = directory / current["source_name"]
+                size = source.stat().st_size if source.is_file() else 0
+                manifest["uploaded_bytes"] = size
+                if size and size == current.get("total_bytes"):
+                    manifest.update(status="processing", processing_stage="queued", processing_progress=0)
+                    _write_manifest_unlocked(directory, manifest)
+    if manifest.get("status") == "processing":
         _start_background_processing(upload_id, database)
 
 
-def _media_response(path: Path) -> FileResponse:
+def _media_response(path: Path) -> Response:
+    # Old single-rendition packages may reference a literal percent sign in the init file.
+    if path.suffix == ".m3u8" and (path.parent / "init_%v.mp4").is_file():
+        return Response(path.read_bytes().replace(b"init_%v.mp4", b"init_%25v.mp4"),
+                        media_type="application/vnd.apple.mpegurl", headers={"Cache-Control": "private, no-cache"})
     types = {
         ".m3u8": "application/vnd.apple.mpegurl",
         ".m4s": "video/iso.segment",
@@ -340,24 +367,66 @@ async def _save_upload(upload: UploadFile, destination: Path, limit: int) -> int
     return size
 
 
+@router.post("/folders", status_code=201, dependencies=[Depends(same_origin)])
+def create_folder(request: Request, key: BrowserKey, token: PrivateSession, folder: Folder):
+    _, owner = _owner(request, key, token)
+    if owner is None:
+        return {"id": str(uuid4())}
+    with request.app.state.database.connection() as connection:
+        return {"id": add_folder(connection, owner, folder)}
+
+
+@router.delete("/folders/{folder_id}", dependencies=[Depends(same_origin)])
+def remove_folder(folder_id: UUID, request: Request, key: BrowserKey, token: PrivateSession):
+    _, owner = _owner(request, key, token)
+    if owner is not None:
+        with request.app.state.database.connection() as connection:
+            delete_folder(connection, owner, folder_id)
+    return {"removed": True}
+
+
+@router.put("/library/{kind}/{item_id}", dependencies=[Depends(same_origin)])
+def update_library_item(kind: Literal["upload", "series"], item_id: str, placement: Placement,
+                        request: Request, key: BrowserKey, token: PrivateSession):
+    _, owner = _owner(request, key, token)
+    if owner is None:
+        raise HTTPException(503, "Catalog database unavailable")
+    with request.app.state.database.connection() as connection:
+        set_placement(connection, owner, kind, item_id, placement)
+    return {"updated": True}
+
+
 @router.get("")
 def list_uploads(request: Request, key: BrowserKey, token: PrivateSession):
-    owner_key, _ = _owner(request, key, token)
+    owner_key, owner = _owner(request, key, token)
+    database = request.app.state.database
+    folders = []
+    series = []
+    locations = {}
+    if owner is not None:
+        with database.connection() as connection:
+            folders = list_folders(connection, owner)
+            series = list_series(connection, owner)
+            rows = connection.execute("""
+                SELECT source_key, folder_id::text FROM videos
+                WHERE owner_id = %s AND video_type = 'upload' AND processing_status <> 'pending'
+            """, (owner,)).fetchall()
+            locations = {row["source_key"]: row["folder_id"] for row in rows}
+    elif MEDIA_ROOT.exists():
+        locations = {directory.name: None for directory in MEDIA_ROOT.iterdir() if directory.is_dir()}
+
     items = []
-    if not MEDIA_ROOT.exists():
-        return JSONResponse({"items": []}, headers={"Cache-Control": "no-store"})
-    for directory in MEDIA_ROOT.iterdir():
-        if not directory.is_dir() or not UPLOAD_ID.fullmatch(directory.name):
+    for upload_id, folder_id in locations.items():
+        if not UPLOAD_ID.fullmatch(upload_id):
             continue
-        with _upload_lock(directory.name):
+        directory = MEDIA_ROOT / upload_id
+        with _upload_lock(upload_id):
             manifest = _read_manifest_raw(directory / "meta.json")
-        if manifest is None:
-            continue
-        if manifest.get("owner_key") == owner_key:
-            _ensure_processing_running(directory.name, directory, manifest, request.app.state.database)
-            items.append(_public_manifest(manifest))
+        if manifest and manifest.get("owner_key") == owner_key:
+            _ensure_processing_running(directory.name, directory, manifest, database)
+            items.append({**_public_manifest(manifest), "folderId": folder_id})
     items.sort(key=lambda item: item.get("created_at", ""), reverse=True)
-    return JSONResponse({"items": items}, headers={"Cache-Control": "no-store"})
+    return JSONResponse({"items": items, "folders": folders, "series": series, "placements": owner is not None}, headers={"Cache-Control": "no-store"})
 
 
 def _finalize_direct_upload(
@@ -442,6 +511,7 @@ def _create_resumable_session(
     size: int,
     en: UploadFile | None,
     ru: UploadFile | None,
+    folder_id: UUID | None,
 ) -> str:
     owner_key, user_id = _owner(request, key, token)
     upload_id = uuid4().hex
@@ -463,10 +533,11 @@ def _create_resumable_session(
         database = request.app.state.database
         if database is not None and user_id is not None:
             with database.connection() as connection:
+                require_folder(connection, user_id, folder_id)
                 row = connection.execute("""
-                    INSERT INTO videos (owner_id, source_key, title, video_type, processing_status)
-                    VALUES (%s, %s, %s, 'upload', 'uploading') RETURNING id
-                """, (user_id, upload_id, title)).fetchone()
+                    INSERT INTO videos (owner_id, source_key, title, video_type, processing_status, folder_id)
+                    VALUES (%s, %s, %s, 'upload', 'uploading', %s) RETURNING id
+                """, (user_id, upload_id, title, folder_id)).fetchone()
             manifest["database_id"] = row["id"]
         _write_manifest(upload_dir, manifest)
     except Exception:
@@ -485,6 +556,7 @@ async def start_resumable_upload(
     size: Annotated[int, Form(gt=0)],
     en: UploadFile | None = File(None),
     ru: UploadFile | None = File(None),
+    folder_id: UUID | None = Form(None),
 ):
     title = title.strip()
     suffix = Path(filename).suffix.lower()
@@ -496,20 +568,22 @@ async def start_resumable_upload(
         raise HTTPException(413, "Размер видео превышает лимит сервера.")
 
     upload_id = await run_in_threadpool(
-        _create_resumable_session, request, key, token, title, filename, suffix, size, en, ru
+        _create_resumable_session, request, key, token, title, filename, suffix, size, en, ru, folder_id
     )
     return JSONResponse({"id": upload_id, "status": "uploading", "uploaded_bytes": 0, "total_bytes": size},
                         status_code=201, headers={"Cache-Control": "no-store"})
 
 
-def _create_youtube_upload_sync(
+def _create_link_upload_sync(
     request: Request,
     key: UUID,
     token: bytes,
-    video_id: str,
+    video_id: str | None,
+    url: str,
     title: str,
     en: UploadFile | None,
     ru: UploadFile | None,
+    folder_id: UUID | None,
 ) -> dict:
     owner_key, user_id = _owner(request, key, token)
     upload_id = uuid4().hex
@@ -518,7 +592,11 @@ def _create_youtube_upload_sync(
     upload_dir.mkdir()
     try:
         manual_tracks = _save_manual_tracks(upload_dir, upload_id, en, ru)
-        result = import_youtube_video(upload_dir, upload_id, video_id, requested_title=title, manual_tracks=manual_tracks)
+        if video_id:
+            result = import_youtube_video(upload_dir, upload_id, video_id, requested_title=title, manual_tracks=manual_tracks)
+        else:
+            result = {"title": title, "source_type": "link", "status": "ready", "url": url,
+                      "audio": [], "subtitles": manual_tracks, "warnings": []}
         manifest = {
             "id": upload_id,
             "owner_key": owner_key,
@@ -532,10 +610,11 @@ def _create_youtube_upload_sync(
         if database is not None and user_id is not None:
             duration_ms = round(float(manifest["duration"]) * 1000) if manifest.get("duration") else None
             with database.connection() as connection:
+                require_folder(connection, user_id, folder_id)
                 row = connection.execute("""
-                    INSERT INTO videos (owner_id, source_key, title, video_type, duration_ms, file_url, processing_status)
-                    VALUES (%s, %s, %s, 'upload', %s, %s, 'ready') RETURNING id
-                """, (user_id, upload_id, manifest["title"], duration_ms, manifest["url"])).fetchone()
+                    INSERT INTO videos (owner_id, source_key, title, video_type, duration_ms, file_url, processing_status, folder_id)
+                    VALUES (%s, %s, %s, 'upload', %s, %s, 'ready', %s) RETURNING id
+                """, (user_id, upload_id, manifest["title"], duration_ms, manifest["url"], folder_id)).fetchone()
             manifest["database_id"] = row["id"]
         _write_manifest(upload_dir, manifest)
     except MediaProcessingError as error:
@@ -547,8 +626,9 @@ def _create_youtube_upload_sync(
     return _public_manifest(manifest)
 
 
+@router.post("/link", status_code=201, dependencies=[Depends(same_origin)])
 @router.post("/youtube", status_code=201, dependencies=[Depends(same_origin)])
-async def create_youtube_upload(
+async def create_link_upload(
     request: Request,
     key: BrowserKey,
     token: PrivateSession,
@@ -556,13 +636,21 @@ async def create_youtube_upload(
     title: Annotated[str, Form(max_length=255)] = "",
     en: UploadFile | None = File(None),
     ru: UploadFile | None = File(None),
+    folder_id: UUID | None = Form(None),
 ):
     video_id = extract_youtube_id(url)
-    if not video_id:
+    if request.url.path.endswith("/youtube") and not video_id:
         raise HTTPException(422, "Введите корректную ссылку на видео YouTube.")
     if "\x00" in title:
         raise HTTPException(422, "Некорректное название видео.")
-    manifest = await run_in_threadpool(_create_youtube_upload_sync, request, key, token, video_id, title.strip(), en, ru)
+    if not video_id:
+        try:
+            parsed = urlsplit(url)
+            if not title.strip() or parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username:
+                raise ValueError
+        except ValueError:
+            raise HTTPException(422, "Invalid video link or title") from None
+    manifest = await run_in_threadpool(_create_link_upload_sync, request, key, token, video_id, url, title.strip(), en, ru, folder_id)
     return JSONResponse(manifest, status_code=201, headers={"Cache-Control": "no-store"})
 
 
@@ -641,11 +729,7 @@ async def append_upload_chunk(
 def upload_status(upload_id: str, request: Request, key: BrowserKey, token: PrivateSession):
     owner_key, _ = _owner(request, key, token)
     directory, manifest = _owned_manifest(upload_id, owner_key)
-    if manifest.get("status") == "uploading":
-        source = directory / manifest["source_name"]
-        manifest["uploaded_bytes"] = source.stat().st_size if source.is_file() else 0
-    elif manifest.get("status") == "processing":
-        _ensure_processing_running(upload_id, directory, manifest, request.app.state.database)
+    _ensure_processing_running(upload_id, directory, manifest, request.app.state.database)
     return JSONResponse(_public_manifest(manifest), headers={"Cache-Control": "no-store"})
 
 
@@ -664,13 +748,12 @@ def retry_processing(upload_id: str, request: Request, key: BrowserKey, token: P
 
 
 @router.post("/{upload_id}/publish", dependencies=[Depends(same_origin)])
-async def publish_upload(upload_id: str, request: Request, key: BrowserKey, token: PrivateSession):
+def publish_upload(upload_id: str, request: Request, key: BrowserKey, token: PrivateSession, payload: dict):
     _require_catalog_admin(request, token)
     owner_key, _ = _owner(request, key, token)
     directory, manifest = _owned_manifest(upload_id, owner_key)
     if manifest.get("status") != "ready" or not (directory / "master.m3u8").is_file():
         raise HTTPException(409, "Видео можно добавить в каталог после завершения обработки.")
-    payload = await request.json()
     slug = str(payload.get("slug", "")).strip().lower()
     title = str(payload.get("title", "")).strip()
     genre = str(payload.get("genre", "")).strip()
@@ -683,7 +766,7 @@ async def publish_upload(upload_id: str, request: Request, key: BrowserKey, toke
     if not isinstance(genres, list):
         genres = []
     genres = list(dict.fromkeys([genre, *[str(value).strip() for value in genres if str(value).strip()]]))
-    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug) or not title or not genre or not 1880 <= year <= 2200:
+    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug) or len(slug) > 255 or not 1 <= len(title) <= 255 or not genre or not 1880 <= year <= 2200:
         raise HTTPException(422, "Проверьте название, жанр, год и URL-имя фильма.")
 
     database = request.app.state.database
@@ -691,22 +774,42 @@ async def publish_upload(upload_id: str, request: Request, key: BrowserKey, toke
     public_file = catalog_prefix + "/master.m3u8"
     cover_url = catalog_prefix + "/poster.jpg"
     with database.connection() as connection:
-        if connection.execute("SELECT 1 FROM videos WHERE owner_id IS NULL AND source_key = %s", (slug,)).fetchone():
+        existing = connection.execute("""
+            SELECT v.id, v.file_url, c.publication_status
+            FROM videos v LEFT JOIN catalog_entries c ON c.video_id = v.id
+            WHERE v.owner_id IS NULL AND v.source_key = %s FOR UPDATE OF v
+        """, (slug,)).fetchone()
+        if existing and (existing["file_url"] != public_file or existing["publication_status"] != "archived"):
             raise HTTPException(409, "В каталоге уже есть фильм с таким URL-именем.")
         primary = connection.execute("SELECT id FROM genres WHERE name = %s", (genre,)).fetchone()
         difficulty = connection.execute("SELECT id FROM difficulty_levels WHERE code = %s", (level,)).fetchone()
         if not primary or not difficulty:
             raise HTTPException(422, "Указанный жанр или уровень отсутствует в каталоге.")
-        row = connection.execute("""
+        row = existing or connection.execute("""
             INSERT INTO videos (source_key, title, video_type, duration_ms, file_url, processing_status)
             VALUES (%s, %s, 'film', %s, %s, 'ready') RETURNING id
         """, (slug, title, round(float(manifest.get("duration") or 0) * 1000) or None, public_file)).fetchone()
+        tracks = {
+            "audio": manifest.get("audio", []),
+            "subtitles": [
+                {**track, "url": catalog_prefix + "/" + track["url"].split("/" + upload_id + "/files/", 1)[1]}
+                for track in manifest.get("subtitles", []) if "/" + upload_id + "/files/" in track["url"]
+            ],
+        }
+        connection.execute("UPDATE videos SET media_tracks = %s, title = %s WHERE id = %s", (Jsonb(tracks), title, row["id"]))
         entry = connection.execute("""
-            INSERT INTO catalog_entries (video_id, genre_id, level_id, description, cover_url, release_year,
+            INSERT INTO catalog_entries (video_id, genre_id, level_id, description, title_ru, description_ru, cover_url, release_year,
                                          sort_order, publication_status)
-            VALUES (%s, %s, %s, %s, %s, %s,
-                (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM catalog_entries), 'published') RETURNING id
-        """, (row["id"], primary["id"], difficulty["id"], str(payload.get("description", ""))[:1000], cover_url, year)).fetchone()
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s,
+                (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM catalog_entries), 'published')
+            ON CONFLICT (video_id) DO UPDATE SET genre_id = excluded.genre_id, level_id = excluded.level_id,
+                description = excluded.description, title_ru = excluded.title_ru, description_ru = excluded.description_ru,
+                release_year = excluded.release_year, publication_status = 'published'
+            RETURNING id
+        """, (row["id"], primary["id"], difficulty["id"], str(payload.get("description", ""))[:1000],
+              str(payload.get("title_ru", "")).strip()[:255], str(payload.get("description_ru", ""))[:1000], cover_url, year)).fetchone()
+        if existing:
+            connection.execute("DELETE FROM catalog_entry_genres WHERE catalog_entry_id = %s", (entry["id"],))
         for name in genres:
             genre_row = connection.execute("SELECT id FROM genres WHERE name = %s", (name,)).fetchone()
             if genre_row:
@@ -743,8 +846,13 @@ def delete_upload(upload_id: str, request: Request, key: BrowserKey, token: Priv
     database = request.app.state.database
     if database is not None and user_id is not None and manifest.get("database_id") is not None:
         with database.connection() as connection:
-            connection.execute("DELETE FROM videos WHERE id = %s AND owner_id = %s",
-                               (manifest["database_id"], user_id))
+            if connection.execute("""
+                SELECT 1 FROM videos v JOIN catalog_entries c ON c.video_id = v.id
+                WHERE v.file_url LIKE %s AND c.publication_status = 'published'
+            """, (f"/api/catalog/%/media/{upload_id}/master.m3u8",)).fetchone():
+                raise HTTPException(409, "Сначала снимите фильм с публикации в каталоге.")
+            connection.execute("DELETE FROM videos WHERE id = %s AND owner_id = %s AND source_key = %s",
+                               (manifest["database_id"], user_id, upload_id))
     shutil.rmtree(directory, ignore_errors=True)
     with _LOCKS_GUARD:
         _UPLOAD_LOCKS.pop(upload_id, None)

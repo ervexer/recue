@@ -2,9 +2,13 @@
 .gitignore
 .venv
 .env
+.env.*
 node_modules
 dist
 var
 **/__pycache__
 **/*.pyc
+.pytest_cache
+.coverage
+coverage
 *.log

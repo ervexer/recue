@@ -287,9 +287,10 @@ def normalize_sidecar(content: bytes, name: str, out_path: Path) -> None:
     if not text:
         raise MediaProcessingError("Выбран пустой файл субтитров.")
     if not text.startswith("WEBVTT"):
+        # SRT uses decimal commas in both timestamps. Leave cue text untouched.
         text = "WEBVTT\n\n" + re.sub(
-            r"(?m)^(\d{2}:\d{2}:\d{2}),(\d{3,})\s*-->",
-            r"\1.\2 -->",
+            r"(?m)^(\d{2,}:\d{2}:\d{2})[,.](\d{3})\s*-->\s*(\d{2,}:\d{2}:\d{2})[,.](\d{3})",
+            r"\1.\2 --> \3.\4",
             text,
         )
     out_path.write_text(text + "\n", encoding="utf-8")
@@ -367,6 +368,7 @@ def process_upload(
     source_height = int(videos[0].get("height") or 0)
     if source_height <= 0:
         raise MediaProcessingError("Не удалось определить разрешение видеодорожки.")
+    source_height += source_height % 2  # yuv420p requires even dimensions.
     target_heights = [height for height in (2160, 1440, 1080, 720, 480, 360) if height < source_height]
     target_heights.append(source_height)
     target_heights = sorted(set(target_heights), reverse=True)
@@ -393,13 +395,15 @@ def process_upload(
             maps.extend(["-map", f"0:{stream['index']}"])
             language = _language(stream)
             name = re.sub(r"[^a-zA-Z0-9_-]", "_", _label(stream)).strip("_")[:40] or f"audio{index + 1}"
-            rendition = f"a:{index},agroup:audio,language:{language},name:{name}"
+            rendition = f"a:{index},agroup:audio,language:{language},name:a{index}_{name}"
             if index == default_audio:
                 rendition += ",default:yes"
             var_map.append(rendition)
 
     _report("transcoding", 15)
     playlist = upload_dir / "master.m3u8"
+    # FFmpeg can leave %v unexpanded for a single rendition.
+    init_name = "init_%v.mp4" if len(var_map) > 1 else "init.mp4"
     _run_ffmpeg_with_progress([
         _binary("ffmpeg"), "-nostdin", "-v", "error", "-nostats", "-progress", "pipe:1",
         "-y", "-i", str(source),
@@ -407,8 +411,9 @@ def process_upload(
         *maps,
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000",
+        "-force_key_frames", "expr:gte(t,n_forced*6)",
         "-f", "hls", "-hls_time", "6", "-hls_playlist_type", "vod",
-        "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init_%v.mp4",
+        "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", init_name,
         "-hls_segment_filename", str(upload_dir / "segment_%v_%06d.m4s"),
         "-hls_flags", "independent_segments", "-master_pl_name", "master.m3u8",
         "-var_stream_map", " ".join(var_map), str(upload_dir / "stream_%v.m3u8"),

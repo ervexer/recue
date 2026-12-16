@@ -3,6 +3,7 @@ import {getBrowserId} from "../collection-storage.js";
 async function request(path, options = {}) {
   const response = await fetch(path, {
     ...options,
+    signal: AbortSignal.any([options.signal, AbortSignal.timeout(options.body instanceof FormData ? 300000 : 30000)].filter(Boolean)),
     credentials: "same-origin",
     headers: {
       Authorization: "Bearer " + getBrowserId(),
@@ -38,18 +39,10 @@ async function checkedFetch(path, options = {}) {
   return response;
 }
 
-async function subtitleBlob(file) {
-  if (!file) return null;
-  let content = (await file.text()).replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
-  if (!content.startsWith("WEBVTT")) {
-    content = "WEBVTT\n\n" + content.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, "$1.$2");
-  }
-  return new Blob([content], {type: "text/vtt"});
-}
-
-export async function createUploadSession({title, source, en, ru}) {
+export async function createUploadSession({title, source, en, ru, folderId}) {
   const body = new FormData();
   body.append("title", title);
+  if (folderId) body.append("folder_id", folderId);
   body.append("filename", source.name);
   body.append("size", String(source.size));
   if (en) body.append("en", en, en.name);
@@ -84,6 +77,7 @@ function sendChunk(path, blob, {offset, total, signal, onChunkProgress}) {
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", path);
     xhr.withCredentials = true;
+    xhr.timeout = 300000;
     xhr.setRequestHeader("Authorization", "Bearer " + getBrowserId());
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
     xhr.setRequestHeader("Upload-Offset", String(offset));
@@ -100,7 +94,7 @@ function sendChunk(path, blob, {offset, total, signal, onChunkProgress}) {
     xhr.upload.onprogress = event => {
       if (event.lengthComputable) onChunkProgress?.(event.loaded);
     };
-    xhr.onerror = () => {
+    xhr.ontimeout = xhr.onerror = () => {
       cleanup();
       reject(new Error("Потеряно соединение с сервером при отправке видео."));
     };
@@ -221,13 +215,14 @@ export function isYouTubeUrl(value) {
   }
 }
 
-export async function createYouTubeUpload({title, url, en, ru}) {
+async function createLinkedUpload({title, url, en, ru, folderId}) {
   const body = new FormData();
+  if (folderId) body.append("folder_id", folderId);
   body.append("url", url.trim());
   body.append("title", (title || "").trim());
   if (en) body.append("en", en, en.name);
   if (ru) body.append("ru", ru, ru.name);
-  const media = await request("/api/uploads/youtube", {method: "POST", body});
+  const media = await request(isYouTubeUrl(url) ? "/api/uploads/youtube" : "/api/uploads/link", {method: "POST", body});
   return {
     ...media,
     url: media.url,
@@ -236,23 +231,9 @@ export async function createYouTubeUpload({title, url, en, ru}) {
   };
 }
 
-export async function createUpload({title, source, en, ru}) {
+export async function createUpload({title, source, en, ru, folderId}) {
   if (typeof source === "string") {
-    if (isYouTubeUrl(source)) {
-      return createYouTubeUpload({title, url: source, en, ru});
-    }
-    const entries = await Promise.all([["en", en], ["ru", ru]].map(async ([lang, file]) => {
-      const blob = await subtitleBlob(file);
-      return blob ? {
-        id: "file-" + lang, lang, label: (lang === "en" ? "English" : "Russian") + " (file)",
-        url: URL.createObjectURL(blob)
-      } : null;
-    }));
-    return {
-      id: crypto.randomUUID(),
-      title, url: source, hls: null, audio: [], subtitles: entries.filter(Boolean), warnings: [],
-      wordSourceId: crypto.randomUUID()
-    };
+    return createLinkedUpload({title, url: source, en, ru, folderId});
   }
 
   const media = await uploadToServer({title, source, en, ru});
@@ -262,14 +243,83 @@ export async function createUpload({title, source, en, ru}) {
   };
 }
 
-export async function listUploads() {
-  const result = await request("/api/uploads");
-  return result.items.filter(item => item.status === "ready").map(item => ({...item, url: item.hls || item.url}));
+// A running development server may predate the placement endpoint. Keep
+// edits in this browser until it restarts, then flush them to PostgreSQL.
+const draftsKey = "recue-dev-library-moves-v1";
+function readDrafts() {
+  try { return JSON.parse(localStorage.getItem(draftsKey)) || {}; }
+  catch { return {}; }
 }
 
-export async function listPendingUploads() {
-  const result = await request("/api/uploads");
-  return result.items.filter(item => item.status !== "ready");
+export async function savePlacement(kind, id, folderId, hidden, local = false) {
+  if (local) {
+    const drafts = readDrafts();
+    drafts[kind + ":" + id] = {kind, id, folderId, hidden};
+    localStorage.setItem(draftsKey, JSON.stringify(drafts));
+    return;
+  }
+  await request("/api/uploads/library/" + kind + "/" + encodeURIComponent(id), {
+    method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify({folderId, hidden})
+  });
+}
+
+export async function listLibrary(signal, development) {
+  const {items, folders = [], series = [], placements} = await request("/api/uploads", {signal});
+  const local = development && !placements;
+  if (development) {
+    const drafts = readDrafts();
+    const entries = Object.entries(drafts);
+    for (const [key, draft] of entries) {
+      if (signal.aborted) break;
+      const target = draft.kind === "series" ? series : items;
+      let item = target.find(row => row.id === draft.id);
+      if (!item && draft.kind === "series") {
+        item = {id: draft.id};
+        series.push(item);
+      }
+      if (!item) {
+        delete drafts[key];
+        continue;
+      }
+      const folderId = folders.some(folder => folder.id === draft.folderId) ? draft.folderId : null;
+      if (!local) {
+        try {
+          await savePlacement(draft.kind, draft.id, folderId, draft.hidden);
+          delete drafts[key];
+        } catch {
+          // Keep the change for a later retry without blocking the rest of the library.
+        }
+      }
+      Object.assign(item, {folderId, hidden: draft.hidden});
+    }
+    if (entries.length && !signal.aborted) {
+      if (Object.keys(drafts).length) localStorage.setItem(draftsKey, JSON.stringify(drafts));
+      else localStorage.removeItem(draftsKey);
+    }
+  }
+  const uploads = [], pending = [];
+  for (const item of items) {
+    if (item.status === "ready") uploads.push({...item, url: item.hls || item.url});
+    else pending.push(item);
+  }
+  return {uploads, pending, folders, series, local};
+}
+
+export function saveFolder(folder) {
+  return request("/api/uploads/folders", {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(folder)
+  });
+}
+
+export async function deleteFolderById(id, parentId, removedIds, local) {
+  await request("/api/uploads/folders/" + encodeURIComponent(id), {method: "DELETE"});
+  if (local) {
+    const drafts = readDrafts();
+    for (const draft of Object.values(drafts)) {
+      if (removedIds.has(draft.folderId)) draft.folderId = parentId;
+    }
+    localStorage.setItem(draftsKey, JSON.stringify(drafts));
+  }
 }
 
 export async function deleteUpload(id) {

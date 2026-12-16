@@ -2,14 +2,14 @@ import logging
 import os
 from contextlib import asynccontextmanager, contextmanager
 from threading import Lock
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from psycopg import Error as DatabaseError
 from psycopg_pool import PoolTimeout
-from pydantic import BaseModel, StrictBool, ValidationError
+from pydantic import BaseModel, Field, StrictBool, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from .ai import router as ai_router
@@ -79,6 +79,16 @@ def reply(body: dict, status: int = 200) -> JSONResponse:
     return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
 
 
+@app.get("/api/ready")
+def ready(request: Request):
+    database = request.app.state.database
+    if database is None:
+        return reply({"ready": False}, 503)
+    with database.connection() as connection:
+        connection.execute("SELECT 1")
+    return reply({"ready": True})
+
+
 @app.get("/api/catalog")
 def catalog(request: Request):
     database = request.app.state.database
@@ -88,18 +98,66 @@ def catalog(request: Request):
         return reply({"configured": True, **read_catalog(connection)})
 
 
+def require_admin(connection, request: Request, token: bytes):
+    if not valid_dev_session(request, token):
+        account = account_for(connection, token, lock=True)
+        if account is None:
+            raise HTTPException(401, "Sign in required")
+        if account["role"] != "admin":
+            raise HTTPException(403, "Administrator access required")
+
+
+class FilmDetails(BaseModel):
+    title: str = Field(min_length=1, max_length=255)
+    title_ru: str | None = Field(default=None, max_length=255)
+    description: str | None = Field(default=None, max_length=1000)
+    description_ru: str | None = Field(default=None, max_length=1000)
+    genre: str
+    year: int = Field(ge=1880, le=2200)
+    level: str
+
+
+@app.patch("/api/catalog/{slug}", dependencies=[Depends(same_origin)])
+def edit_catalog_film(slug: str, request: Request, token: PrivateSession, details: FilmDetails):
+    database = request.app.state.database
+    if database is None:
+        raise HTTPException(503, "Catalog database unavailable")
+    with database.connection() as connection:
+        require_admin(connection, request, token)
+        entry = connection.execute("""
+            SELECT c.id, c.video_id, c.genre_id FROM catalog_entries c JOIN videos v ON v.id = c.video_id
+            WHERE v.source_key = %s AND v.owner_id IS NULL AND v.video_type = 'film'
+              AND c.publication_status = 'published' FOR UPDATE
+        """, (slug,)).fetchone()
+        if not entry:
+            raise HTTPException(404, "Film not found")
+        genre = connection.execute("SELECT id FROM genres WHERE name = %s", (details.genre,)).fetchone()
+        level = connection.execute("SELECT id FROM difficulty_levels WHERE code = %s", (details.level,)).fetchone()
+        if not genre or not level or not details.title.strip():
+            raise HTTPException(422, "Invalid film details")
+        connection.execute("UPDATE videos SET title = %s WHERE id = %s", (details.title.strip(), entry["video_id"]))
+        connection.execute("""
+            UPDATE catalog_entries SET genre_id = %s, level_id = %s, release_year = %s,
+                title_ru = COALESCE(%s, title_ru), description = COALESCE(%s, description),
+                description_ru = COALESCE(%s, description_ru)
+            WHERE id = %s
+        """, (genre["id"], level["id"], details.year, details.title_ru, details.description,
+              details.description_ru, entry["id"]))
+        connection.execute("DELETE FROM catalog_entry_genres WHERE catalog_entry_id = %s AND genre_id = %s",
+                           (entry["id"], entry["genre_id"]))
+        connection.execute("""
+            INSERT INTO catalog_entry_genres (catalog_entry_id, genre_id) VALUES (%s, %s) ON CONFLICT DO NOTHING
+        """, (entry["id"], genre["id"]))
+    return reply({"updated": True})
+
+
 @app.delete("/api/catalog/{slug}", dependencies=[Depends(same_origin)])
 def delete_catalog_film(slug: str, request: Request, token: PrivateSession):
     database = request.app.state.database
     if database is None:
         raise HTTPException(503, "Catalog database unavailable")
     with database.connection() as connection:
-        if not valid_dev_session(request, token):
-            account = account_for(connection, token, lock=True)
-            if account is None:
-                raise HTTPException(401, "Sign in required")
-            if account["role"] != "admin":
-                raise HTTPException(403, "Administrator access required")
+        require_admin(connection, request, token)
         if not remove_catalog_film(connection, slug):
             raise HTTPException(404, "Film not found")
     return reply({"removed": True})
@@ -140,8 +198,61 @@ async def save_collections(request: Request, token: PrivateSession, key: Annotat
     return await run_in_threadpool(save_update, database, request, key, token, update)
 
 
+class Playback(BaseModel):
+    source: Literal["public", "private"]
+    slug: str = Field(min_length=1, max_length=255)
+    position: int = Field(ge=0, le=10**12)
+    watched: StrictBool
+    modified: int = Field(ge=0, le=10**15)
+
+
+@app.get("/api/playback")
+def playback(request: Request, token: PrivateSession, key: Annotated[UUID, Depends(browser_id)]):
+    database = request.app.state.database
+    if not database:
+        return reply({"configured": False})
+    with database.connection() as connection:
+        user = authenticated_profile(connection, request, key, token)["user_id"]
+        items = connection.execute("""
+            SELECT CASE WHEN v.owner_id IS NULL THEN 'public' ELSE 'private' END AS source,
+                   v.source_key AS slug, p.position_ms AS position, p.watched, p.client_time AS modified
+            FROM viewing_progress p JOIN videos v ON v.id = p.video_id
+            LEFT JOIN catalog_entries c ON c.video_id = v.id
+            WHERE p.user_id = %s AND (v.owner_id = %s OR c.publication_status = 'published')
+        """, (user, user)).fetchall()
+    return reply({"configured": True, "items": items})
+
+
+@app.put("/api/playback", dependencies=[Depends(same_origin)])
+def save_playback(request: Request, token: PrivateSession, data: Playback,
+                  key: Annotated[UUID, Depends(browser_id)]):
+    database = request.app.state.database
+    if not database:
+        return reply({"configured": False})
+    with database.connection() as connection:
+        user = authenticated_profile(connection, request, key, token)["user_id"]
+        video = connection.execute("""
+            SELECT v.id FROM videos v LEFT JOIN catalog_entries c ON c.video_id = v.id
+            WHERE v.source_key = %s AND (
+                (%s AND v.owner_id = %s) OR
+                (%s AND v.owner_id IS NULL AND c.publication_status = 'published'))
+        """, (data.slug, data.source == "private", user, data.source == "public")).fetchone()
+        if not video:
+            raise HTTPException(404, "Video not found")
+        connection.execute("""
+            INSERT INTO viewing_progress (user_id, video_id, position_ms, watched, client_time)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (user_id, video_id) DO UPDATE
+            SET position_ms = excluded.position_ms, watched = excluded.watched,
+                updated_at = now(), client_time = excluded.client_time
+            WHERE viewing_progress.client_time < excluded.client_time
+        """, (user, video["id"], data.position, data.watched, data.modified))
+    return reply({"configured": True})
+
+
 class Bookmark(BaseModel):
     saved: StrictBool
+    private: StrictBool = False
 
 
 @app.get("/api/saved-videos")
@@ -162,7 +273,7 @@ def save_video(slug: str, request: Request, payload: Bookmark, token: PrivateSes
         return reply({"configured": False})
     with database.connection() as connection:
         profile = authenticated_profile(connection, request, key, token)
-        found = set_bookmark(connection, profile["user_id"], slug, payload.saved)
+        found = set_bookmark(connection, profile["user_id"], slug, payload.saved, payload.private)
         if not found:
             raise HTTPException(404, "Video not found")
     return reply({"configured": True, "saved": payload.saved})

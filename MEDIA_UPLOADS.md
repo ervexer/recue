@@ -13,3 +13,9 @@ Install an FFmpeg distribution that includes both ffmpeg and ffprobe, and make b
 Only text subtitle formats that FFmpeg can convert to WebVTT are displayed as selectable captions. Image-based subtitle streams such as PGS are reported as unsupported; they require OCR and are not converted to text. Subtitles burned into the picture cannot be extracted.
 
 HLS.js handles playback and audio-track selection in browsers that support Media Source Extensions. Safari can use its native HLS player as a fallback. Browser support still depends on the device being able to decode H.264/AAC.
+
+## Processing capacity
+
+The API processes one video at a time by default. Set `RECUE_MEDIA_WORKERS` to the number of concurrent FFmpeg jobs the host can sustain. The queue runs inside one API process. Use one API process per media directory until a shared job scheduler is available. After a restart, opening My uploads or checking an upload's status requeues unfinished processing. Keep PostgreSQL and the media directory together when backing up or restoring a deployment.
+
+The Docker Compose web service waits for `GET /api/ready` to report a working database connection and completed migrations.
