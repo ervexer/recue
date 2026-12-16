@@ -94,7 +94,6 @@ dialog h2 { font-size: 1.8rem; margin-bottom: 1rem; }
 .upload-modes { min-height: 3.2rem; }
 .upload-modes button, #uploads-form small { font-size: 1.05rem; }
 #uploads-title, #uploads-form .upload-link, #uploads-form .sub { height: 2.8rem; font-size: 1.25rem; }
-#uploads-form .drop { height: 10rem; font-size: 1.6rem; }
 #uploads-form .upload-link input { font-size: inherit; }
 #watch-play, .play-pulse { z-index: 3; }
 .play-pulse {
@@ -197,10 +196,9 @@ dialog h2 { font-size: 1.8rem; margin-bottom: 1rem; }
   background: var(--raised); color: var(--ink);
 }
 [data-theme=light] :is(.levels [aria-pressed=true],.upload-toggle,.upload-folder-toggle,.upload-save,.actions button,.profile-button--primary,
-.collection-tool-btn.is-accent,.collection-word-form button[type=submit],.guest-auth-link,.auth-submit,#create-collection,#next,.upload-folder-confirm) {
+.collection-tool-btn.is-accent,.collection-word-form button[type=submit],.guest-auth-link,.auth-submit,#create-collection,.upload-folder-confirm) {
   background: var(--accent); color: white; border-color: var(--accent);
 }
-[data-theme=light] #next::before { border-color: white; }
 [data-theme=light] :is(.profile-identity p,.profile-activity dt,.collection-word-source,.collection-translate summary,.collection-context h3,.collection-word-line time,
 .collection-pick small,.collection-word-form label small,.collection-word-jump,.collection-word-footer,
 .watch-cue-hint,.watch-note-time,.watch-notes h3,.watch-tag,.card-menu summary,.auth-switch,.upload-folder-heading,#watch-empty,#collection-empty,#collection-count,
@@ -254,7 +252,7 @@ dialog h2 { font-size: 1.8rem; margin-bottom: 1rem; }
 [data-theme=light] .collection-context .collection-context-lines p { background: transparent; }
 [data-theme=light] .collection-practice { --lavender: var(--accent); }
 [data-theme=light] :is(#create-collection,.collection-tool-btn.is-accent,.auth-submit,.guest-auth-link,
-  .upload-toggle,.upload-save,.upload-folder-toggle,.profile-button--primary,#next):hover { background: var(--accent-strong); }
+  .upload-toggle,.upload-save,.upload-folder-toggle,.profile-button--primary):hover { background: var(--accent-strong); }
 [data-theme=light] .watch-screen { --muted: #bbb; --panel: #171716; --raised: #292926; --hover: #333330; }
 .watch-cue-hint, .watch-notes h3, .watch-sidebar-heading h2, .watch-sidebar-heading a { font-size: 1rem; }
 #watch-words .watch-note-word span { text-transform: lowercase; }

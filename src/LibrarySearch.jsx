@@ -75,7 +75,13 @@ export function LibrarySearch({catalog, uploads, folders, tasks, onFolder, query
         if (list.current) list.current.scrollTop = 0;
       }}/>
     <button ref={toggle} id="find" type="submit" aria-label={t("Search")} aria-expanded={open}
-      aria-controls="header-search-input"><i className="lens" aria-hidden="true"/></button>
+      aria-controls="header-search-input">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+        strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+        <circle cx="10" cy="10" r="6"/>
+        <path d="m14.25 14.25 5.25 5.25"/>
+      </svg>
+    </button>
     {expanded && <div ref={list} className="library-results" id="library-results" role="listbox" aria-label={label}
       onMouseDown={event => event.preventDefault()}>
       {groups.map(group => <div key={group.label} role="group" aria-label={t(group.label)}>

@@ -68,9 +68,14 @@ nav [aria-current]::after{opacity:1}
   height:41.0625rem;
   object-fit:cover;
 }
-.intro{position:absolute;left:47.8125rem;top:12.5rem;width:28.75rem}
+.intro{position:absolute;left:47.8125rem;top:10.75rem;width:min(34rem,calc(100% - 49.8125rem))}
 h1,.upload h2{font-size:2rem;font-weight:400;line-height:2.375rem}
-.intro p{width:28.125rem;margin-top:3.375rem;color:var(--muted);line-height:1.4375rem}
+.intro h1{font-size:clamp(1.9rem,4.5vw,2.55rem);line-height:1.15}
+.intro p{margin-top:2.5rem;color:var(--muted);font-size:1.25rem;line-height:1.4}
+.intro .search{width:100%;min-height:3rem;margin-top:2rem}
+.intro .search,.intro .levels{font-size:1.125rem}
+.intro .levels span{width:auto}
+.intro .levels button{height:1.65rem;font-size:.9375rem}
 .search{margin-top:2.9375rem;display:flex;align-items:center;gap:0.5rem;border:0.0625rem solid var(--line);width:26.375rem;height:3rem;padding:0 0.75rem;color:var(--muted)}
 .search input{flex:1;min-width:0;padding:0;color:var(--ink);outline:0}
 .search:focus-within{border-color:var(--ink)}
@@ -84,28 +89,33 @@ input::placeholder{color:var(--muted);opacity:1}
 .section-heading{justify-content:space-between;margin:0 0.5rem 1.75rem 0}
 .section-heading h2{font-weight:600;font-size:1.375rem;line-height:1.625rem}
 #all,.actions button{text-transform:uppercase;font-weight:600}
-#all{font-size:0.6875rem;display:flex;gap:1.25rem;align-items:center}
+#all{font-size:max(16px,1rem);display:flex;gap:1.25rem;align-items:center}
 #all span{font:1.125rem Arial}
-.shelf{position:relative}
-#films{display:grid;grid-auto-flow:column;grid-auto-columns:calc((100% - 3.75rem)/5);gap:0.9375rem;overflow-x:auto;scrollbar-width:none}
+#films{display:grid;grid-auto-flow:column;grid-auto-columns:calc((100% - 3.75rem)/5);gap:0.9375rem;overflow-x:auto;scrollbar-width:thin}
 .card{height:14rem;background:#0a0a09;border:0.0625rem solid var(--line);text-align:left;display:flex;flex-direction:column}
 .card>img{width:100%;height:9.4375rem;object-fit:cover}
 .card-body{padding:1rem 0.9375rem 0 1.0625rem;width:100%}
 .card-title{display:flex;justify-content:space-between;align-items:center;font-size:1rem;font-weight:600}
 .card small{display:block;margin-top:0.3125rem;color:var(--muted);font-size:0.625rem;font-weight:600;letter-spacing:0.04375rem;text-transform:uppercase}
-#next{position:absolute;top:4.1875rem;right:0.5625rem;background:var(--ink);color:black;border-radius:50%;width:2.25rem;height:2.25rem;font:0/1 Arial}
-#next:before{content:"";display:inline-block;width:0.4375rem;height:0.4375rem;border:solid #000;border-width:0.0875rem 0.0875rem 0 0;transform:rotate(45deg)}
 [hidden]{display:none!important}
-.upload{margin:3.75rem 1.625rem 1.75rem;border:0.0625rem solid var(--line);height:33.0625rem;display:grid;grid-template-columns:1fr 1fr}
+.upload{margin:3.75rem 1.625rem 1.75rem;border:0.0625rem solid var(--line);min-height:33.0625rem;display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
 form{width:24.75rem;margin:2.8125rem 0 0 6.5625rem}
 form p{margin-top:0.25rem;color:var(--muted)}
+.upload > form{width:min(31rem,calc(100% - 8.5625rem));margin:2.8125rem auto 2.8125rem clamp(2rem,7vw,6.5625rem)}
+.upload h2{font-size:clamp(2rem,4.5vw,2.4rem);line-height:1.15}
+.upload > form > p{font-size:1.125rem}
 .title-label{display:block;margin-top:1.25rem;font-size:1.5rem;line-height:1.8125rem}
 #title,.sub{display:flex;width:100%;height:1.5625rem;padding:0 0.25rem;border:0.0625rem solid var(--muted)}
-#title{margin-top:0.25rem;font-size:0.875rem}
+#title{margin-top:0.25rem;font-size:1.125rem}
+.upload :is(#title,.sub){min-height:2.25rem;height:auto;padding:.35rem .6rem}
+.upload .sub{font-size:1.0625rem;gap:.55rem}
+.upload .sub small{font-size:.875rem}
 .drop,.sub{position:relative;align-items:center;border:0.0625rem solid var(--ink)}
-.drop{display:flex;flex-direction:column;justify-content:center;height:7.5rem;margin:0.8125rem 0 0.875rem;gap:0.3125rem;font-size:1.5rem}
+.drop{display:flex;flex-direction:column;justify-content:center;min-height:clamp(10rem,13vw,12rem);padding:1rem;margin:.8125rem 0 .875rem;gap:.45rem;font-size:clamp(1.5rem,3vw,1.85rem);line-height:1.2;text-align:center}
 .drop img{width:2.5rem;height:2.0625rem;object-fit:contain}
-.drop span,.sub small{max-width:95%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.drop span{max-width:100%;overflow-wrap:anywhere}
+.drop small{font-size:1.0625rem}
+.sub small{max-width:95%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 small{font-size:0.875rem;color:var(--muted)}
 .sub{gap:0.9375rem;margin-bottom:0.8125rem}
 .sub small{font-size:0.75rem;max-width:60%}
@@ -390,7 +400,7 @@ figure::after{content:"";position:absolute;inset:0;background:rgba(48,34,34,.24)
   border: 1px solid var(--muted);
   font-size: .875rem;
 }
-#uploads-form .drop { text-align: center; height: 9rem; margin-block: 1rem; }
+#uploads-form .drop { margin-block: 1rem; }
 #uploads-form .sub { margin-bottom: 0; }
 #uploads-form .sub + .sub { margin-top: .8125rem; }
 #uploads-form .sub small { flex: 1; min-width: 0; }
@@ -431,7 +441,6 @@ figure::after{content:"";position:absolute;inset:0;background:rgba(48,34,34,.24)
 @media(max-width:740px) {
   .upload-card { min-height: 0; }
   .upload-card .upload-artwork { height: auto; aspect-ratio: 1.59; }
-  #uploads-form .drop span { white-space: normal; }
 }
 .watch-breadcrumb {
   display: flex;
@@ -439,9 +448,11 @@ figure::after{content:"";position:absolute;inset:0;background:rgba(48,34,34,.24)
   gap: .4rem;
   margin-bottom: 1rem;
   color: var(--muted);
-  font-size: .6875rem;
+  font-size: max(15px, .9375rem);
   font-weight: 600;
+  line-height: 1.3;
   letter-spacing: .06rem;
+  overflow-wrap: anywhere;
   text-transform: uppercase;
 }
 #watch-page { padding: .375rem 1.5rem .625rem; }
@@ -926,8 +937,7 @@ header { gap: 1rem; }
   }
   h1 { font-size: clamp(1.65rem, 3.2vw, 2.4rem); line-height: 1.12; }
   .intro p, .search { width: 100%; }
-  .intro p { margin-top: clamp(1rem, 3vw, 2.5rem); }
-  .search { margin-top: clamp(1rem, 3vw, 2.5rem); }
+  .intro :is(p,.search) { margin-top: clamp(1rem, 3vw, 2.5rem); }
   .levels { flex-wrap: wrap; gap: .5rem; }
   .levels span { width: 100%; }
   #catalog { height: auto; min-height: 19rem; }
@@ -969,9 +979,9 @@ header { gap: 1rem; }
   .hero::after { display: none; }
   .poster { width: 100%; max-height: 68vh; aspect-ratio: 1 / 1; object-fit: cover; }
   .intro { padding: 1.25rem .5rem .5rem; }
-  h1, .upload h2 { font-size: clamp(1.7rem, 7vw, 2rem); line-height: 1.14; }
+  h1 { font-size: clamp(1.7rem, 7vw, 2rem); line-height: 1.14; }
   .intro p { margin-top: 1rem; line-height: 1.4; }
-  .search { height: 2.75rem; margin-top: 1rem; }
+  .intro .search { margin-top: 1rem; }
   .levels { margin-top: .85rem; gap: .5rem; }
   .levels span { width: auto; margin-right: auto; }
   #catalog { padding: 1.25rem 1rem; }
@@ -989,7 +999,7 @@ header { gap: 1rem; }
   .upload-popover { width: min(27rem, calc(100vw - 1.2rem)); }
   #folder-popover { width: min(27rem, calc(100vw - 1.2rem)); }
   .upload { margin: 1rem .75rem; }
-  .upload > form { width: 100%; }
+  .upload > form { width: 100%; margin: 0; }
   .watch-layout { grid-template-columns: minmax(0, 1fr); }
   #watch-page { padding: .75rem; }
   #watch-meta { gap: .35rem; }

@@ -1,6 +1,7 @@
 /* Header search */
 header:has(.header-search input:not([hidden])) { z-index: 20; }
 .header-search { position: relative; }
+#find { flex: none; width: 2rem; height: 2rem; }
 #header-search-input {
   width: clamp(18rem, 26vw, 27rem); height: max(40px, 2.25rem);
   font-size: max(18px, 1rem); padding: 0 .8rem; background: var(--paper);

@@ -103,7 +103,6 @@ const russian = {
   "English level": "Уровень английского",
   "Continue watching": "Продолжить просмотр",
   "Recommended for you": "Рекомендации для вас",
-  "Next film": "Следующий фильм",
   "No films match your search.": "По вашему запросу ничего не найдено.",
   "No films match these filters.": "Нет фильмов с такими параметрами.",
   "Film catalog": "Каталог фильмов",

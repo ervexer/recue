@@ -54,12 +54,10 @@ export function Home({uploads, preferred, onUpload, hidden, catalog}) {
     .flatMap(item => item.genres || [item.genre]));
   const score = film => (film.level === preferred ? 3 : 0) + (film.url ? 1 : 0)
     + film.genres.filter(genre => interests.has(genre)).length;
-  const [offset, setOffset] = useState(0);
   const recommendations = useRef(null);
   const matches = hidden ? [] : films.filter(film => (!level || level === film.level) && matchesQuery(film, query))
     .filter(film => query || level || (!playback.get(film).watched && !playback.get(film).position))
     .sort((a, b) => score(b) - score(a));
-  const ordered = matches.slice(offset).concat(matches.slice(0, offset));
   return <main id="home-page" hidden={hidden}>
     <section className="hero">
       <img loading={hidden ? "lazy" : "eager"} fetchPriority={hidden ? "low" : "high"} className="poster" src={asset("hero.png")} alt="Did you catch that? RE:CUE / English through film"/>
@@ -73,7 +71,6 @@ export function Home({uploads, preferred, onUpload, hidden, catalog}) {
             placeholder={t("Search films by title or genre")} value={query} onChange={event => {
               setQuery(event.target.value);
               setHighlight(level);
-              setOffset(0);
             }} onKeyDown={event => { if (event.key === "Enter") recommendations.current.scrollIntoView(); }}/>
         </label>
         <div className="levels" aria-label={t("English level")}><span>{t("English level")}</span>{levels.map(value =>
@@ -81,7 +78,6 @@ export function Home({uploads, preferred, onUpload, hidden, catalog}) {
             const next = level === value ? "" : value;
             setLevel(next);
             setHighlight(next);
-            setOffset(0);
           }}>{value}</button>)}</div>
       </div>
     </section>
@@ -92,9 +88,7 @@ export function Home({uploads, preferred, onUpload, hidden, catalog}) {
     </section>}
     <section id="catalog" ref={recommendations}>
       <div className="section-heading"><h2>{t("Recommended for you")}</h2><a id="all" href="#/catalog">{t("Catalog")} <span aria-hidden="true">⟶</span></a></div>
-      <div className="shelf"><div id="films">{ordered.map(film => <FilmCard key={film.image} film={film} href={onUpload ? undefined : "#/login"}/>)}</div>
-        <button id="next" aria-label={t("Next film")} hidden={matches.length < 2} onClick={() => setOffset((offset + 1) % matches.length)}>❯</button>
-      </div>
+      <div id="films">{matches.map(film => <FilmCard key={film.image} film={film} href={onUpload ? undefined : "#/login"}/>)}</div>
       <p id="empty" hidden={matches.length > 0}>{t("No films match your search.")}</p>
     </section>
     {onUpload && <section className="upload" aria-labelledby="upload-heading">
