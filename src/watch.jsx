@@ -3,10 +3,70 @@ import React, {useEffect, useRef, useState} from "react";
 import {captionParts, dialogueHints, selectedPhrase} from "./media/dialogue.js";
 import {Playback} from "./playback.js";
 import {ContextText} from "./collections.jsx";
-import {analyzePhrase, formatTime} from "./media.js";
+import {Choice} from "./Choice.jsx";
+import {analyzePhrase, formatTime, lookupTranslations} from "./media.js";
 
 const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2];
 const MAX_PHRASE_LENGTH = 160; // AnalyzeRequest.word
+
+function DictionarySources({sources}) {
+  const label = t("Dictionary sources");
+  return <details className="watch-dictionary-sources" onBlur={event => {
+    if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
+  }} onKeyDown={event => {
+    if (event.key !== "Escape" || !event.currentTarget.open) return;
+    event.stopPropagation();
+    event.currentTarget.open = false;
+    event.currentTarget.querySelector("summary").focus();
+  }}>
+    <summary aria-label={label} title={label}>
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor"
+        strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.25"/>
+      </svg>
+    </summary>
+    <div>
+      <a href="https://freedictionaryapi.com/" target="_blank" rel="noopener noreferrer">FreeDictionaryAPI.com</a>
+      <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noopener noreferrer">CC BY-SA 4.0</a>
+      {sources.map(term => <a key={term} href={"https://en.wiktionary.org/wiki/" + encodeURIComponent(term.replaceAll(" ", "_"))}
+        target="_blank" rel="noopener noreferrer" lang="en">Wiktionary · {term}</a>)}
+    </div>
+  </details>;
+}
+
+function Dictionary({lookup, retry, analyze}) {
+  const options = lookup?.options;
+  const groups = new Map();
+  for (const {text, pos} of options || []) {
+    if (!groups.has(pos)) groups.set(pos, []);
+    groups.get(pos).push(text);
+  }
+  return <div className="watch-dictionary">
+    <div className="watch-dictionary-heading">
+      <span>{t("Translation options")}</span>
+      {lookup?.sources?.length > 0 && <DictionarySources sources={lookup.sources}/>}
+    </div>
+    {!lookup ? <p role="status">{t("Looking up translations…")}</p>
+      : lookup.error ? <div className="watch-ai-error">
+        <p role="alert">{t(lookup.error)}</p>
+        <button type="button" onClick={retry}>{t("Retry")}</button>
+      </div>
+      : !options.length ? <p role="status">{t("No Russian entry found. Try analyzing the context with AI.")}</p>
+      : <div className="watch-variants" role="group" aria-label={t("Translation options")}>
+        {Array.from(groups, ([pos, words]) => <div className="watch-variant-row" key={pos || "other"}>
+          {pos && <small>{t(pos)}</small>}
+          <div lang="ru">
+            {words.map((text, index) => <React.Fragment key={text}>
+              {index > 0 && ", "}{text === options[0].text ? <mark>{text}</mark> : text}
+            </React.Fragment>)}
+          </div>
+        </div>)}
+      </div>}
+    <button type="button" className="watch-analyze" onClick={analyze}>
+      {t("Analyze in context with AI")} <span aria-hidden="true">→</span>
+    </button>
+  </div>;
+}
 
 // Clamp to the nearest word, including gaps and the ends of wrapped lines.
 function nearestWord(event) {
@@ -48,9 +108,9 @@ function CaptionLine({text, onSelectionStart, onInspect}) {
   }, [pointerId]);
 
   function startSelection(event) {
-    if (event.pointerType !== "mouse" || event.button !== 0 || !event.target.matches("button")) return;
+    if (!event.isPrimary || event.button !== 0 || !event.target.matches("button")) return;
     const start = Number(event.target.dataset.part);
-    // Capture on the parent so mouse release cannot also click a word.
+    // Keep the gesture alive across gaps and wrapped subtitle lines.
     event.currentTarget.setPointerCapture(event.pointerId);
     setDrag({pointerId: event.pointerId, parts, context: onSelectionStart(), start, end: start});
   }
@@ -68,12 +128,20 @@ function CaptionLine({text, onSelectionStart, onInspect}) {
   }
 
   return <p id="watch-cue" onPointerDown={startSelection} onPointerMove={moveSelection}
+    onTouchEnd={event => {
+      // The result panel can appear under the finger before the browser synthesizes a click.
+      if (event.cancelable && event.target.matches("button")) event.preventDefault();
+    }}
     onPointerUp={finishSelection} onLostPointerCapture={() => setDrag(null)} onPointerCancel={() => setDrag(null)}>
     {parts.map((part, index) => {
       const selected = drag && index >= Math.min(drag.start, drag.end) && index <= Math.max(drag.start, drag.end);
       const className = selected ? "cue-selected" : undefined;
       return index % 2
-        ? <button type="button" key={index} data-part={index} className={className} onClick={() => onInspect(part)}>{part}</button>
+        ? <button type="button" key={index} data-part={index} className={className}
+          onClick={event => {
+            // Pointer selections finish on release. Only keyboard/assistive clicks need this path.
+            if (event.detail === 0) onInspect(part);
+          }}>{part}</button>
         : <span key={index} className={className}>{part}</span>;
     })}
   </p>;
@@ -262,8 +330,11 @@ export function Watch({preferences, change, route, profile, onEnrich, collection
   const [activeWord, setActiveWord] = useState(null);
   const inspecting = activeWord && !activeWord.id;
   const phraseTooLong = inspecting && Array.from(activeWord.word).length > MAX_PHRASE_LENGTH;
+  const [analysisRequested, setAnalysisRequested] = useState(false);
+  const showDictionary = inspecting && !analysisRequested && !phraseTooLong;
+  const [lookup, setLookup] = useState(null);
   const [aiState, setAiState] = useState({loading: false, data: null, error: ""});
-  const [aiRetryKey, setAiRetryKey] = useState(0);
+  const [retryKey, setRetryKey] = useState(0);
   const playback = React.useContext(Playback);
   const {size: captionSize, background: captionBackground, pauseOnWordClick} = preferences;
   const setCaptionSize = size => change({size});
@@ -283,6 +354,22 @@ export function Watch({preferences, change, route, profile, onEnrich, collection
   const [started, setStarted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [failed, setFailed] = useState(false);
+  const inlinePanelOpen = useRef(false);
+
+  // Inline captions and translation share the scrollable page on portrait phones.
+  useEffect(() => {
+    if (isFullscreen || !matchMedia("(max-width: 740px) and (orientation: portrait)").matches) {
+      inlinePanelOpen.current = false;
+      return;
+    }
+    const panel = screen.current.querySelector(".watch-word-panel, .watch-popover");
+    if (panel) {
+      panel.scrollIntoView({block: "nearest"});
+    } else if (inlinePanelOpen.current) {
+      screen.current.scrollIntoView({block: "nearest"});
+    }
+    inlinePanelOpen.current = Boolean(panel);
+  }, [activeWord, lookup, analysisRequested, openMenu, isFullscreen]);
 
   const subtitles = media?.subtitles || Object.entries(media?.tracks || {}).map(([lang, url]) => ({
     id: lang, lang, label: lang === "en" ? t("English") : lang === "ru" ? t("Russian") : lang, url
@@ -679,6 +766,7 @@ export function Watch({preferences, change, route, profile, onEnrich, collection
       if (event.key === "Escape") {
         if (openMenu) setOpenMenu(null);
         else if (activeWord) setActiveWord(null);
+        else if (!document.fullscreenElement) setIsFullscreen(false);
         return;
       }
       if (!media || failed || event.ctrlKey || event.metaKey || event.altKey) return;
@@ -688,7 +776,7 @@ export function Watch({preferences, change, route, profile, onEnrich, collection
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable) return;
       }
       if (event.code === "Space" || event.key === " ") {
-        if (target instanceof HTMLElement && target.closest("a, summary")) return;
+        if (target instanceof HTMLElement && target.closest("a, summary, .watch-word-panel button, .note-detail button")) return;
         event.preventDefault();
         togglePlay();
         revealControls();
@@ -802,10 +890,18 @@ export function Watch({preferences, change, route, profile, onEnrich, collection
   }
 
   async function toggleFullscreen() {
-    try {
-      if (document.fullscreenElement) await document.exitFullscreen();
-      else await screen.current?.requestFullscreen();
-    } catch { /* Fullscreen can be disabled by browser policy. */ }
+    if (document.fullscreenElement) {
+      await document.exitFullscreen().catch(() => {});
+    } else if (isFullscreen) {
+      setIsFullscreen(false);
+    } else {
+      // Preserve interactive captions when the browser cannot fullscreen a container.
+      try {
+        await screen.current.requestFullscreen();
+      } catch {
+        setIsFullscreen(true);
+      }
+    }
   }
 
   function continueWatching() {
@@ -829,19 +925,35 @@ export function Watch({preferences, change, route, profile, onEnrich, collection
     const trimmed = word.trim();
     if (!trimmed) return;
     setOpenMenu(null);
-    setAiRetryKey(0);
-    setAiState({loading: true, data: null, error: ""});
+    selectTranslationMode(preferences.autoAnalyze);
     setActiveWord({word: trimmed, ...snapshot});
   }
+
+  function selectTranslationMode(analyze) {
+    setAnalysisRequested(analyze);
+    setRetryKey(0);
+    setLookup(null);
+    setAiState({loading: analyze, data: null, error: ""});
+  }
+
+  useEffect(() => {
+    if (!showDictionary) return;
+    const controller = new AbortController();
+    setLookup(null);
+    lookupTranslations({word: activeWord.word, caption: activeWord.caption, signal: controller.signal}).then(result => {
+      if (!controller.signal.aborted) setLookup(result);
+    }).catch(error => {
+      if (!controller.signal.aborted) {
+        setLookup({error: error.name === "Error" ? error.message : "Translation unavailable."});
+      }
+    });
+    return () => controller.abort();
+  }, [activeWord, showDictionary, retryKey]);
 
   // Keep an in-flight analysis alive if the user starred the word before it finished.
   const pendingAnalysis = useRef(null);
   useEffect(() => {
-    if (!activeWord?.word || phraseTooLong) {
-      setAiState({loading: false, data: null, error: ""});
-      return;
-    }
-    if (activeWord.translationTerm && activeWord.transcription && activeWord.examples && !aiRetryKey) {
+    if (!analysisRequested || !activeWord?.word || phraseTooLong) {
       setAiState({loading: false, data: null, error: ""});
       return;
     }
@@ -854,7 +966,7 @@ export function Watch({preferences, change, route, profile, onEnrich, collection
       context: activeWord.context || activeWord.word,
       ...activeWord.hints,
       targetLanguage: "ru",
-      force: aiRetryKey > 0,
+      force: retryKey > 0,
       signal: controller.signal
     }).then(data => {
       if (controller.signal.aborted) return;
@@ -874,7 +986,9 @@ export function Watch({preferences, change, route, profile, onEnrich, collection
       pendingAnalysis.current = null;
       if (!job.savedId) controller.abort();
     };
-  }, [activeWord, aiRetryKey, phraseTooLong]);
+  }, [activeWord, analysisRequested, retryKey, phraseTooLong]);
+
+  const dictionaryTerm = lookup?.options?.[0]?.text || "";
 
   function toggleStarActiveWord() {
     if (!activeWord) return;
@@ -887,27 +1001,32 @@ export function Watch({preferences, change, route, profile, onEnrich, collection
     onSave(route.wordLibrary || source, sourceId, {
       id,
       word: activeWord.word.toLowerCase(),
-      transcription: aiState.data?.transcription || "",
+      transcription: ipa || "",
       examples: aiState.data?.example || "",
       time: activeWord.time,
       context: activeWord.context,
       translation: aiState.data?.context_translation || activeWord.caption || "",
-      translationTerm: activeWord.translationTerm || aiState.data?.translation?.slice(0, 160) || ""
+      translationTerm: (showDictionary ? dictionaryTerm : aiState.data?.translation || "").slice(0, 160)
     });
   }
 
-  function handleVideoScreenClick() {
+  function handleVideoScreenClick(event) {
     if (inspecting || openMenu) {
       setActiveWord(null);
       setOpenMenu(null);
       return;
     }
+    if (playing && !controlsVisible && event.nativeEvent.pointerType === "touch" &&
+        (isFullscreen || !matchMedia("(max-width: 740px) and (orientation: portrait)").matches)) {
+      revealControls();
+      return;
+    }
     if (media && !failed) togglePlay();
   }
 
-  const term = activeWord?.translationTerm || aiState.data?.translation || savedActiveNote?.translationTerm;
-  const ipa = activeWord?.transcription || aiState.data?.transcription || savedActiveNote?.transcription;
-  const translated = activeWord?.translation || aiState.data?.context_translation || savedActiveNote?.translation || activeWord?.caption;
+  const term = aiState.data?.translation || activeWord?.translationTerm || savedActiveNote?.translationTerm;
+  const ipa = activeWord?.transcription || aiState.data?.transcription || savedActiveNote?.transcription || lookup?.transcription;
+  const translated = aiState.data?.context_translation || activeWord?.translation || savedActiveNote?.translation || activeWord?.caption;
   const examples = activeWord?.examples || aiState.data?.example || savedActiveNote?.examples;
   const currentQualityLabel = qualityIndex === -1
     ? t("Auto")
@@ -931,10 +1050,14 @@ export function Watch({preferences, change, route, profile, onEnrich, collection
           </div>
         </div>
         <div
-          className={"watch-screen" + (showControlsBar ? " controls-visible" : "")}
+          className={"watch-screen" + (isFullscreen ? " is-fullscreen" : "") + (showControlsBar ? " controls-visible" : "")}
           ref={screen}
-          onMouseMove={revealControls}
-          onMouseLeave={() => { setOpenMenu(null); if (playing && !inspecting) setControlsVisible(false); }}
+          onPointerMove={event => { if (event.pointerType === "mouse") revealControls(); }}
+          onPointerLeave={event => {
+            if (event.pointerType !== "mouse") return;
+            setOpenMenu(null);
+            if (playing && !inspecting) setControlsVisible(false);
+          }}
           style={{
             "--watch-caption-scale": captionSize / 100,
             "--watch-caption-size": `${captionSize}%`,
@@ -982,6 +1105,7 @@ export function Watch({preferences, change, route, profile, onEnrich, collection
                 type="button"
                 className={"watch-word-star" + (savedActiveNote ? " is-saved" : "")}
                 hidden={phraseTooLong}
+                disabled={showDictionary && !savedActiveNote && !dictionaryTerm}
                 aria-pressed={Boolean(savedActiveNote)}
                 aria-label={savedActiveNote ? t("Remove from collection") : t("Add to collection")}
                 title={savedActiveNote ? t("Remove from collection") : t("Add to collection")}
@@ -991,35 +1115,33 @@ export function Watch({preferences, change, route, profile, onEnrich, collection
               </button>
               <button type="button" className="watch-word-close" aria-label={t("Close word details")} onClick={() => setActiveWord(null)}>×</button>
             </div>
-            <div className="watch-ai-box" lang="ru">
-              {phraseTooLong && <p role="alert">{t("Select a shorter phrase (up to 160 characters).")}</p>}
-              {!phraseTooLong && aiState.loading && <p className="watch-ai-status">{t("Analyzing context…")}</p>}
-              {aiState.error && <div className="watch-ai-error">
-                <p role="alert">{aiState.error}</p>
-                <button type="button" onClick={() => setAiRetryKey(value => value + 1)}>{t("Retry")}</button>
-              </div>}
-              {term && <p className="watch-ai-translation">{term}</p>}
-            </div>
-            <div className="watch-context-heading">
-              <p className="watch-word-label">{t("Context")}</p>
-              {aiState.data && <button type="button" onClick={() => setAiRetryKey(value => value + 1)}>
-                {t("Translate again")}
-              </button>}
-            </div>
-            <p className="watch-word-context"><ContextText text={activeWord.context} term={activeWord.word}/></p>
-            {translated && <p className="watch-word-context" lang="ru"><ContextText text={translated} term={term}/></p>}
-            {examples && <><p className="watch-word-label">{t("Examples")}</p>
-              <p className="examples"><ContextText text={examples} term={activeWord.word}/></p></>}
-            {aiState.data?.explanation && <p className="watch-ai-text">{aiState.data.explanation}</p>}
-            {savedActiveNote && onMoveWord && <label className="watch-word-collection">
-              <span className="watch-word-label">{t("Collection")}</span>
-              <select
-                value={savedActiveNote.groupId}
-                onChange={event => onMoveWord(savedActiveNote.id, event.target.value)}
-              >
-                {collections.groups.map(group => <option key={group.id} value={group.id}>{group.id === "favorites" ? t(group.name) : group.name}</option>)}
-              </select>
-            </label>}
+            {phraseTooLong && <p role="alert">{t("Select a shorter phrase (up to 160 characters).")}</p>}
+            {showDictionary && <Dictionary lookup={lookup} retry={() => setRetryKey(value => value + 1)}
+              analyze={() => selectTranslationMode(true)}/>}
+            {analysisRequested && !phraseTooLong && <>
+              <div className="watch-ai-box">
+                {aiState.loading && <p className="watch-ai-status" role="status">{t("Analyzing context…")}</p>}
+                {aiState.error && <div className="watch-ai-error">
+                  <p role="alert">{aiState.error}</p>
+                  <button type="button" onClick={() => setRetryKey(value => value + 1)}>{t("Retry")}</button>
+                </div>}
+                {term && <p className="watch-ai-translation" lang="ru">{term}</p>}
+              </div>
+              <div className="watch-context-heading">
+                <p className="watch-word-label">{t("Context")}</p>
+                {aiState.data && <button type="button" onClick={() => setRetryKey(value => value + 1)}>
+                  {t("Translate again")}
+                </button>}
+              </div>
+              <p className="watch-word-context"><ContextText text={activeWord.context} term={activeWord.word}/></p>
+              {translated && <p className="watch-word-context" lang="ru"><ContextText text={translated} term={term}/></p>}
+              {examples && <><p className="watch-word-label">{t("Examples")}</p>
+                <p className="examples"><ContextText text={examples} term={activeWord.word}/></p></>}
+              {aiState.data?.explanation && <p className="watch-ai-text">{aiState.data.explanation}</p>}
+              <button type="button" className="watch-back-to-options" onClick={() => selectTranslationMode(false)}>
+                <span aria-hidden="true">← </span>{t("Translation options")}
+              </button>
+            </>}
             <button type="button" className="watch-word-time" onClick={() => {
               setActiveWord(null);
               seekTo(activeWord.time);
@@ -1065,6 +1187,11 @@ export function Watch({preferences, change, route, profile, onEnrich, collection
               <label className="watch-popover-toggle">
                 <span>{t("Pause when selecting a word or phrase")}</span>
                 <input type="checkbox" checked={pauseOnWordClick} onChange={event => setPauseOnWordClick(event.target.checked)}/>
+              </label>
+              <label className="watch-popover-toggle">
+                <span>{t("Analyze in context with AI immediately")}</span>
+                <input type="checkbox" checked={preferences.autoAnalyze}
+                  onChange={event => change({autoAnalyze: event.target.checked})}/>
               </label>
             </>}
 
@@ -1197,6 +1324,7 @@ export function Watch({preferences, change, route, profile, onEnrich, collection
                   title={t("Settings")}
                   onClick={event => {
                     event.currentTarget.blur();
+                    setActiveWord(null);
                     setSettingsTab("main");
                     setOpenMenu(current => current === "settings" ? null : "settings");
                   }}
@@ -1226,7 +1354,7 @@ export function Watch({preferences, change, route, profile, onEnrich, collection
         </div>
         {currentSubtitle && <div id="watch-subtitles">
           <button type="button" id="watch-save-line" disabled={!text.trim()} onClick={() => openWordInspector(text.trim())}>{t("Inspect current line")}</button>
-          <p className="watch-cue-hint">{t("Click a word or drag across the subtitles to translate a phrase. Click the star to save it.")}</p>
+          <p className="watch-cue-hint">{t("Select a word or drag across the subtitles to translate a phrase. Use the star to save it.")}</p>
         </div>}
         {details?.description && <p className="film-synopsis">{details.description}</p>}
         {media?.warnings?.length > 0 && <ul className="watch-media-warnings" aria-label={t("Media processing notes")}>
@@ -1245,9 +1373,8 @@ export function Watch({preferences, change, route, profile, onEnrich, collection
           <p id="watch-empty" hidden={notes.length > 0}>{t("Saved words from this video will appear here.")}</p>
           <ul id="watch-words">{notes.map(note => <li key={note.id}>
             <button type="button" className="watch-note-word" aria-expanded={activeWord?.id === note.id} onClick={() => {
-              setAiRetryKey(0);
               setOpenMenu(null);
-              setAiState({loading: false, data: null, error: ""});
+              selectTranslationMode(preferences.autoAnalyze && !(note.translationTerm && note.transcription && note.examples));
               setActiveWord(activeWord?.id === note.id ? null : note);
             }}>
               <strong>{note.word.toLowerCase()} <small className="ipa">{note.transcription}</small></strong>
@@ -1263,12 +1390,25 @@ export function Watch({preferences, change, route, profile, onEnrich, collection
               onRemove(note.id);
             }}>×</button>
             {activeWord?.id === note.id && <div className="note-detail">
+              {onMoveWord && <>
+                <h3>{t("Collection")}</h3>
+                <Choice label={t("Move to collection")} value={note.groupId}
+                  options={collections.groups.map(group => [group.id, group.id === "favorites" ? t(group.name) : group.name])}
+                  onChange={groupId => onMoveWord(note.id, groupId)}/>
+              </>}
               {aiState.loading && <p role="status">{t("Analyzing context…")}</p>}
-              {aiState.error && <button type="button" onClick={() => setAiRetryKey(value => value + 1)}>{t("Retry")}</button>}
+              {aiState.error && <div className="watch-ai-error">
+                <p role="alert">{aiState.error}</p>
+                <button type="button" onClick={() => setRetryKey(value => value + 1)}>{t("Retry")}</button>
+              </div>}
+              {aiState.data && term !== note.translationTerm && <p lang="ru"><strong>{term}</strong></p>}
               <h3>{t("Context")}</h3>
               <p><ContextText text={note.context} term={note.word}/></p>
               {translated && <p lang="ru"><ContextText text={translated} term={term}/></p>}
               {examples && <><h3>{t("Examples")}</h3><p className="examples"><ContextText text={examples} term={note.word}/></p></>}
+              {aiState.data?.explanation && <p lang="ru">{aiState.data.explanation}</p>}
+              {!analysisRequested && !examples && <button type="button" className="watch-analyze"
+                onClick={() => selectTranslationMode(true)}>{t("Analyze in context with AI")}</button>}
             </div>}
           </li>)}</ul>
           <button type="button" id="watch-collect" aria-pressed={saved} onClick={onToggleFilm}>{saved ? t("Remove from collection") : t("Save to collection")}</button>

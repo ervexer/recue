@@ -16,11 +16,10 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from .auth import browser_id, private_session, same_origin
+from .auth import translation_session
 from .database import BACKEND_DIR
 
 router = APIRouter(prefix="/api/ai", tags=["ai"])
-PrivateSession = Annotated[bytes, Depends(private_session)]
 
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -286,12 +285,10 @@ def ai_config():
     }, headers={"Cache-Control": "no-store"})
 
 
-@router.post("/analyze", dependencies=[Depends(same_origin)])
+@router.post("/analyze", dependencies=[Depends(translation_session)])
 async def analyze_phrase(
     payload: AnalyzeRequest,
     request: Request,
-    _key: Annotated[Any, Depends(browser_id)],
-    _token: PrivateSession,
 ):
     result = await run_in_threadpool(_analyze_sync, request, payload)
     return JSONResponse(result, headers={"Cache-Control": "no-store"})

@@ -17,6 +17,7 @@ import "./practice.css";
 import "./folders.css";
 import {LibrarySearch} from "./LibrarySearch.jsx";
 import "./navigation.css";
+import "./mobile.css";
 
 const Watch = React.lazy(() => import("./watch.jsx").then(module => ({default: module.Watch})));
 
@@ -36,6 +37,12 @@ class PageBoundary extends React.Component {
 }
 
 const tabs = [["#home", "Home"], ["#/catalog", "Catalog"], ["#/uploads", "My uploads"], ["#/collections", "Collections"]];
+const tabIcons = {
+  Home: "M3 10 12 3l9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1Z",
+  Catalog: "M3 4h7v7H3zM14 4h7v7h-7zM3 15h7v6H3zM14 15h7v6h-7z",
+  "My uploads": "M12 16V3m-5 5 5-5 5 5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4",
+  Collections: "M5 3h14v18l-7-5-7 5Z"
+};
 
 function isPrivateRoute(hash) {
   return hash === "#/profile" || hash.startsWith("#/watch/");
@@ -370,7 +377,9 @@ function Workspace({preferences, change, hash, mode, account, onSubmitAccount, o
             leaveWatch(route);
           }
         }}>
-          {t(label)}{route === "#/uploads" && activeUploadCount > 0 ? ` (${activeUploadCount})` : ""}
+          <svg className="tab-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={tabIcons[label]}/></svg>
+          <span>{t(label)}{route === "#/uploads" && activeUploadCount > 0 ? ` (${activeUploadCount})` : ""}</span>
         </a>;
       })}</nav>
       <div className="tools">
@@ -435,7 +444,7 @@ function Workspace({preferences, change, hash, mode, account, onSubmitAccount, o
 
 function App() {
   const [preferences, setPreferences] = useState(() => {
-    const defaults = {theme: "dark", language: "en", size: 100, background: "dark", pauseOnWordClick: true};
+    const defaults = {theme: "dark", language: "en", size: 100, background: "dark", pauseOnWordClick: true, autoAnalyze: false};
     let next = defaults;
     try { next = {...defaults, ...JSON.parse(localStorage.getItem("recue-caption-style-v1"))}; } catch {}
     setLanguage(next.language);

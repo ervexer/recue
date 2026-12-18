@@ -201,12 +201,6 @@
   .tools:has(.guest-auth-link) {
     gap: .5rem;
   }
-
-  .tools:has(.guest-auth-link) .header-search input {
-    width: clamp(3rem, 19vw, 5rem);
-    padding-inline: .25rem;
-    font-size: .9rem;
-  }
 }
 
 @media (max-width: 740px) {

@@ -20,6 +20,7 @@ from .collections import Update, sync_collections
 from .database import create_pool, database_url, migrate
 from .media import catalog_media_router, router as media_router
 from .media.processing import MAX_SUBTITLE_BYTES, MAX_UPLOAD_BYTES
+from .translator import router as translator_router
 
 BODY_LIMIT = 4 * 1024 * 1024
 logger = logging.getLogger(__name__)
@@ -73,6 +74,7 @@ app.include_router(auth_router)
 app.include_router(media_router)
 app.include_router(catalog_media_router)
 app.include_router(ai_router)
+app.include_router(translator_router)
 
 
 def reply(body: dict, status: int = 200) -> JSONResponse:

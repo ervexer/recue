@@ -332,6 +332,7 @@ export function Collections({collections, setCollections, activeId, onSelect, sa
   const [selected, setSelected] = useState([]);
   const [sortBy, setSortBy] = useState("recent");
   const [practicing, setPracticing] = useState(false);
+  const [listOpen, setListOpen] = useState(false);
   const page = useRef(null);
   const input = useRef(null);
   const group = collections.groups.find(item => item.id === activeId) || favorites;
@@ -357,6 +358,7 @@ export function Collections({collections, setCollections, activeId, onSelect, sa
 
   function choose(id) {
     closeMenus(page.current);
+    setListOpen(false);
     onSelect(id);
     setQuery("");
     setSearchOpen(false);
@@ -442,6 +444,12 @@ export function Collections({collections, setCollections, activeId, onSelect, sa
 
   return <main id="collections-page" aria-label={t("Collections")} ref={page}>
     <aside aria-label={t("Collection list")}>
+      <button type="button" className="collection-switcher" aria-expanded={listOpen}
+        aria-controls="collection-list collection-films" onClick={() => setListOpen(!listOpen)}>
+        {t("Collections")} ({collections.groups.length})
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2"
+          aria-hidden="true"><path d="m5 8 5 5 5-5"/></svg>
+      </button>
       <button type="button" id="create-collection" onClick={() => edit()}><img src={asset("recue-create-folder-icon.png")} alt=""/> {t("Create collection")}</button>
       <ul id="collection-list">{collections.groups.map((item, index) => {
         const entries = collections.words.filter(word => word.groupId === item.id);
@@ -485,7 +493,10 @@ export function Collections({collections, setCollections, activeId, onSelect, sa
         </div>
         {!practicing && <div className="collection-tools">
           <button type="button" className="collection-tool-btn" onClick={() => openWordEditor(null)}>{t("+ Add word")}</button>
-          <button type="button" className="collection-tool-btn is-accent" disabled={!words.length} onClick={() => setPracticing(value => !value)}>
+          <button type="button" className="collection-tool-btn is-accent" disabled={!words.length} onClick={() => {
+            setListOpen(false);
+            setPracticing(true);
+          }}>
             {t("Practice")}
           </button>
           <Filter id="word-sort" label="Newest" values={["A–Z", "By time"]} all="Newest"

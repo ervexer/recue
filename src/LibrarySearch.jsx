@@ -19,12 +19,12 @@ export function LibrarySearch({catalog, uploads, folders, tasks, onFolder, query
     setOpen(false);
     onQuery("");
     setActive(-1);
-    if (restoreFocus) toggle.current.focus();
+    if (restoreFocus) toggle.current.focus({preventScroll: true});
   }
 
   useEffect(() => {
     if (!open) return;
-    input.current.focus();
+    input.current.focus({preventScroll: true});
     const dismiss = event => {
       if (!input.current?.form?.contains(event.target)) close();
     };
@@ -45,8 +45,7 @@ export function LibrarySearch({catalog, uploads, folders, tasks, onFolder, query
 
   function submit(event) {
     event.preventDefault();
-    if (!open) return setOpen(true);
-    if (!expanded) return close(true);
+    if (!expanded) return;
     if (rows.length) choose(rows[active] || rows[0]);
     else input.current.focus();
   }
@@ -65,42 +64,44 @@ export function LibrarySearch({catalog, uploads, folders, tasks, onFolder, query
   let index = -1;
   return <form className="header-search" role="search" onSubmit={submit} onKeyDown={keyDown}
     onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) close(); }}>
-    <input ref={input} id="header-search-input" type="search" role="combobox" aria-label={label}
-      aria-expanded={expanded} aria-controls={expanded ? "library-results" : undefined} aria-autocomplete="list"
-      aria-activedescendant={rows[active] ? "search-item-" + active : undefined}
-      placeholder={label} autoComplete="off" hidden={!open}
-      value={query} onChange={event => {
-        onQuery(event.target.value);
-        setActive(-1);
-        if (list.current) list.current.scrollTop = 0;
-      }}/>
-    <button ref={toggle} id="find" type="submit" aria-label={t("Search")} aria-expanded={open}
-      aria-controls="header-search-input">
+    <button ref={toggle} id="find" type="button" aria-label={t("Search")} aria-expanded={open}
+      aria-controls="header-search-panel" onClick={() => open ? close(true) : setOpen(true)}>
       <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor"
         strokeWidth="2" strokeLinecap="round" aria-hidden="true">
         <circle cx="10" cy="10" r="6"/>
         <path d="m14.25 14.25 5.25 5.25"/>
       </svg>
     </button>
-    {expanded && <div ref={list} className="library-results" id="library-results" role="listbox" aria-label={label}
-      onMouseDown={event => event.preventDefault()}>
-      {groups.map(group => <div key={group.label} role="group" aria-label={t(group.label)}>
-        <div className="result-heading" aria-hidden="true">{t(group.label)} <span>{group.rows.length}</span></div>
-        {group.rows.map(row => {
-          const i = ++index;
-          return <div key={i} id={"search-item-" + i} role="option" aria-selected={active === i}
-            onMouseMove={() => setActive(i)} onClick={() => choose(row)}>
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-              strokeWidth="1.6" strokeLinejoin="round" aria-hidden="true">
-              <path d={group.label === "Folders" ? "M2 6a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"
-                : "M3 5h18v14H3z M10 9v6l5-3Z"}/>
-            </svg>
-            <span>{row.title}{row.detail && <small>{row.detail}</small>}</span>
-            <span className="result-arrow" aria-hidden="true">↗</span>
-          </div>;
-        })}
-      </div>)}
-      {!rows.length && <p role="status">{t(loading ? "Loading…" : "No results found.")}</p>}
-    </div>}
+    <div id="header-search-panel" hidden={!open}>
+      <input ref={input} id="header-search-input" type="search" role="combobox" aria-label={label}
+        aria-expanded={expanded} aria-controls={expanded ? "library-results" : undefined} aria-autocomplete="list"
+        aria-activedescendant={rows[active] ? "search-item-" + active : undefined}
+        placeholder={label} autoComplete="off"
+        value={query} onChange={event => {
+          onQuery(event.target.value);
+          setActive(-1);
+          if (list.current) list.current.scrollTop = 0;
+        }}/>
+      {expanded && <div ref={list} className="library-results" id="library-results" role="listbox" aria-label={label}
+        onMouseDown={event => event.preventDefault()}>
+        {groups.map(group => <div key={group.label} role="group" aria-label={t(group.label)}>
+          <div className="result-heading" aria-hidden="true">{t(group.label)} <span>{group.rows.length}</span></div>
+          {group.rows.map(row => {
+            const i = ++index;
+            return <div key={i} id={"search-item-" + i} role="option" aria-selected={active === i}
+              onMouseMove={() => setActive(i)} onClick={() => choose(row)}>
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                strokeWidth="1.6" strokeLinejoin="round" aria-hidden="true">
+                <path d={group.label === "Folders" ? "M2 6a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"
+                  : "M3 5h18v14H3z M10 9v6l5-3Z"}/>
+              </svg>
+              <span>{row.title}{row.detail && <small>{row.detail}</small>}</span>
+              <span className="result-arrow" aria-hidden="true">↗</span>
+            </div>;
+          })}
+        </div>)}
+        {!rows.length && <p role="status">{t(loading ? "Loading…" : "No results found.")}</p>}
+      </div>}
+    </div>
   </form>;
 }

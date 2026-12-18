@@ -1,18 +1,21 @@
 /* Header search */
-header:has(.header-search input:not([hidden])) { z-index: 20; }
-.header-search { position: relative; }
+header:has(#header-search-panel:not([hidden])) { z-index: 20; }
 #find { flex: none; width: 2rem; height: 2rem; }
+#header-search-panel {
+  position: absolute; top: calc(100% + .5rem); right: .75rem;
+  width: min(27rem, calc(100% - 1.5rem)); padding: .5rem;
+  background: var(--panel); border: 1px solid var(--line); border-radius: .45rem;
+  box-shadow: 0 .65rem 2rem #0003;
+}
 #header-search-input {
-  width: clamp(18rem, 26vw, 27rem); height: max(40px, 2.25rem);
-  font-size: max(18px, 1rem); padding: 0 .8rem; background: var(--paper);
+  display: block; width: 100%; height: max(40px, 2.25rem);
+  font-size: max(18px, 1rem); padding: 0 .8rem; background: var(--paper); border: 1px solid var(--line);
 }
 #header-search-input:focus-visible { outline: none; border-color: var(--accent, var(--muted)); }
 #header-search-input::placeholder { color: var(--muted); }
 .library-results {
-  position: absolute; top: calc(100% + .55rem); right: 0; width: 100%;
-  max-height: min(65dvh, 31rem); padding: .35rem; overflow-y: auto; overscroll-behavior: contain;
-  background: var(--panel); border: 1px solid var(--line); box-shadow: 0 .65rem 2rem #0003;
-  border-radius: .45rem; font-size: max(19px, 1.08rem); scrollbar-width: thin;
+  max-height: min(60dvh, 29rem); margin-top: .35rem; overflow-y: auto; overscroll-behavior: contain;
+  font-size: max(19px, 1.08rem); scrollbar-width: thin;
 }
 .library-results [role=group] + [role=group] { border-top: 1px solid var(--line); margin-top: .35rem; }
 .library-results .result-heading {
@@ -27,21 +30,6 @@ header:has(.header-search input:not([hidden])) { z-index: 20; }
 .library-results small { display: block; font-size: max(16px, .9rem); margin-top: .1rem; color: var(--muted); }
 .library-results svg, .result-arrow { color: var(--muted); }
 .library-results p { padding: .8rem; color: var(--muted); }
-@media (min-width:1101px) and (max-width:1300px) {
-  header:has(.header-search input:not([hidden])) nav { gap: .9rem; left: 15.5%; }
-  header:has(.guest-auth-link) #header-search-input { width: 21vw; }
-}
-@media (max-width:1100px) {
-  #header-search-input { width: min(46vw, 28rem); }
-}
-@media (max-width:740px) {
-  header:has(.header-search input:not([hidden])) { grid-template-areas: "tools tools"; padding-block: .5rem; }
-  header:has(.header-search input:not([hidden])) .brand { display: none; }
-  header:has(.header-search input:not([hidden])) .tools { width: 100%; }
-  .header-search:has(input:not([hidden])) { flex: 1; min-width: 0; }
-  #header-search-input { width: 100%; min-width: 0; padding-inline: .5rem; font-size: 17px; }
-  .library-results { position: fixed; inset: 4rem .5rem auto; width: auto; }
-}
 
 /* Profile and settings drawer */
 dialog.profile-drawer {

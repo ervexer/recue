@@ -159,6 +159,16 @@ def same_origin(request: Request) -> None:
         raise HTTPException(403, "Origin not allowed")
 
 
+def translation_session(request: Request, token: Annotated[bytes, Depends(private_session)],
+                        _key: Annotated[UUID, Depends(browser_id)], _origin: Annotated[None, Depends(same_origin)]):
+    # Verify the session before spending quota and release the connection before network I/O.
+    if valid_dev_session(request, token):
+        return
+    with database_for(request).connection() as connection:
+        if account_for(connection, token) is None:
+            raise HTTPException(401, "Sign in required")
+
+
 @router.get("/session")
 def session(request: Request):
     key = token_hash(request.cookies.get(COOKIE))

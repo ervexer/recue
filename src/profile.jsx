@@ -166,6 +166,10 @@ export function Profile({onClose, account, profile, update, onSignOut, collectio
             <input type="checkbox" role="switch" checked={preferences.pauseOnWordClick}
               onChange={event => change({pauseOnWordClick: event.target.checked})}/>
           </label>
+          <label className="profile-row">{t("Analyze in context with AI immediately")}
+            <input type="checkbox" role="switch" checked={preferences.autoAnalyze}
+              onChange={event => change({autoAnalyze: event.target.checked})}/>
+          </label>
           <label className="profile-row">{t("Subtitle size")}
             <span><input type="range" min="75" max="160" step="5" value={preferences.size}
               onChange={event => change({size: Number(event.target.value)})}/> {preferences.size}%</span>
